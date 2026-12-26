@@ -174,6 +174,8 @@ class GeminiLiveConfig:
                            system_instruction=self.system_instruction + rules + mode_instruction)
         cfg = instance.to_live_connect_config()
         # Use selected response language rather than restricting output ASR to the input language.
+        if not LANGS[prefs["spoken_language"]]:
+            cfg.input_audio_transcription = types.AudioTranscriptionConfig()
         cfg.output_audio_transcription = types.AudioTranscriptionConfig(
             **({"language_codes": LANGS[prefs['response_language']]} if LANGS[prefs['response_language']] else {})
         )

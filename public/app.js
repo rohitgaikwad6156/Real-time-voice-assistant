@@ -83,6 +83,7 @@ let toolActivityTimer = null;
 let conversationSwitchInProgress = false;
 const BARGE_IN_COOLDOWN_MS = 200;
 let retryCount=0, heartbeat=null, lastPacket=0, reconnectBlocked=false, transportSession=null;
+let stableTimer=null, wantResume=false;
 let captureVersion=0, startingMic=false, pendingTextRequest=null, suppressResponse=null;
 const MAX_BUFFERED_AUDIO = 24000; // 750 ms of mono PCM16 @ 16 kHz; never replay stale frames.
 const tabIdentity = (() => {
@@ -103,6 +104,7 @@ function voiceSettings() {
   };
 }
 function resetTransportState() {
+  clearTimeout(stableTimer); stableTimer=null;
   clearInterval(heartbeat); heartbeat=null; transportSession=null; suppressResponse=null;
   if (audioPlayer) { audioPlayer.stop(); audioPlayer.cancelledTurnIds.clear(); }
   if (pendingTextRequest) {
@@ -113,7 +115,7 @@ function resetTransportState() {
   finalizeUserTurn(); currentAssistantBubble=null;
 }
 window.VOICE_APPLY_REALTIME_SETTINGS=()=>{
-  reconnectBlocked=false; retryCount=0;
+  reconnectBlocked=false; retryCount=0; wantResume=false;
   if (websocket?.readyState===WebSocket.OPEN) websocket.close(1000,'settings');
   else initWebSocket();
 };
@@ -618,7 +620,7 @@ function initWebSocket() {
       setConnectionState("connecting", "Authenticating...");
       setControlsEnabled(false);
       socket.send(JSON.stringify({
-        type: "auth", protocol:2, tab_id:tabIdentity, voice_settings:voiceSettings(),
+        type: "auth", protocol:2, tab_id:tabIdentity, voice_settings:voiceSettings(), resume:wantResume,
         token: config.AUTH_TOKEN,
         conversation_id: config.CONVERSATION_ID,
       }));
@@ -645,6 +647,7 @@ function initWebSocket() {
       if (websocket !== socket) return;
       websocket = null;
 
+      wantResume=!!transportSession && !reconnectBlocked && !conversationSwitchInProgress && event.reason!=="settings";
       resetTransportState();
       if (conversationSwitchInProgress) return;
 
@@ -667,7 +670,7 @@ function initWebSocket() {
 }
 
 function beginConversationSwitch() {
-  resetTransportState(); captureVersion++; startingMic=false; reconnectBlocked=false; retryCount=0;
+  wantResume=false; resetTransportState(); captureVersion++; startingMic=false; reconnectBlocked=false; retryCount=0;
   conversationSwitchInProgress = true;
   clearReconnectTimer();
   setControlsEnabled(false);
@@ -769,7 +772,8 @@ function handleServerMessage(message) {
     }
     if (message.status === "authenticated" || message.status === "ready") {
       if(retryCount>0)window.VoicePlatform?.metric?.("reconnect_success",1);
-      retryCount=0; reconnectBlocked=false; clearInterval(heartbeat); lastPacket=Date.now();
+      clearTimeout(stableTimer); stableTimer=setTimeout(()=>{retryCount=0;},15000);
+      reconnectBlocked=false; clearInterval(heartbeat); lastPacket=Date.now();
       heartbeat=setInterval(()=>{
         if(websocket?.readyState!==WebSocket.OPEN)return;
         if(Date.now()-lastPacket>70000){websocket.close(4000,"heartbeat");return;}

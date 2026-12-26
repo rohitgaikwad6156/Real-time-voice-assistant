@@ -65,6 +65,7 @@ class VoiceSession:
         self._client_options = {}
         self._device_key = ""
         self._resume_handle = None
+        self._want_resume = False
         self._can_resume = True
         self._recovering = False
         self._manual_active = False
@@ -98,9 +99,10 @@ class VoiceSession:
                 raise ValueError("Conversation unavailable.")
         else:
             conversation = await asyncio.to_thread(ensure_conversation, owner)
+        executor = get_default_tool_executor(user_id=owner, conversation_id=conversation["id"])
         self.user_id, self.user_email = owner, str(payload.get("email",""))
         self.conversation_id = conversation["id"]
-        self.tool_executor = get_default_tool_executor(user_id=self.user_id, conversation_id=self.conversation_id)
+        self.tool_executor = executor
         self._identity_monitor = asyncio.create_task(self._watch_identity(token,payload["exp"]))
         await self.send_status(status="authenticated", conversation=conversation)
         # Text or explicit microphone capture starts the billable provider session.
@@ -189,7 +191,7 @@ class VoiceSession:
         settings = dict(context.get("settings") or {})
         settings.update(self._client_options)
         self._prefs = live_preferences(settings)
-        handle = self._resume_handle or (resume_cache.take(self.resume_key) if self._device_key and not self._private else None)
+        handle = self._resume_handle or (resume_cache.take(self.resume_key) if self._want_resume and self._device_key and not self._private else None)
         await self._attach_budget()
         # Expired/rejected provider handles get exactly one fresh handshake.
         for candidate in ([handle, None] if handle else [None]):
@@ -287,13 +289,18 @@ class VoiceSession:
         recover = False
         try:
             while self.is_active and self.gemini_session is stream and stream is not None:
+                received=False
                 async for message in stream.receive():
+                    received=True
                     if not self.is_active or self.gemini_session is not stream:
                         return
                     await self._process_gemini_message(message)
                     if getattr(message,"go_away",None) is not None:
                         recover = True
                         return
+                if not received:  # A cleanly closed receive iterator must not spin.
+                    recover = True
+                    return
         except asyncio.CancelledError:
             return
         except Exception as exc:
@@ -302,6 +309,8 @@ class VoiceSession:
         finally:
             if recover and self.is_active and self.gemini_session is stream:
                 await self.send_status("reconnecting", "Reconnecting to voice; microphone audio is not replayed.")
+                if self._user_buffer or self._assistant_buffer or self._assistant_text or self._tool_tasks:
+                    self._can_resume = False
                 await self.handle_interrupt()
                 await self.reset_gemini_session(close_task=False)
                 # Browser reconnect uses fresh credentials, a scoped handle if eligible,
@@ -333,6 +342,9 @@ class VoiceSession:
                 self._user_buffer = (self._user_buffer + text)[:MAX_WS_TEXT_LENGTH*2]
                 finished = bool(getattr(input_trans,"finished",False))
                 await self._transcript("user",text,self._user_buffer,finished)
+
+            if getattr(sc,"interrupted",False):
+                return  # New input may share this packet; cancelled output must not.
 
             output_trans = getattr(sc, "output_transcription", None)
             if output_trans is not None and getattr(output_trans, "text", None):
@@ -481,7 +493,15 @@ class VoiceSession:
 
     async def close(self) -> None:
         self.is_active = False
-        if self._device_key and self._resume_handle and self._can_resume and not self._private and not self._tool_tasks:
+        incomplete = bool(self._user_buffer or self._assistant_buffer or self._assistant_text)
+        if incomplete:
+            try:
+                await self._persist_user(self._user_buffer)
+                await self._persist_assistant(self._assistant_buffer or self._assistant_text,interrupted=True)
+            except Exception:
+                logger.warning("Could not save interrupted turn for %s",self.session_id)
+            self._reset_turn_buffers()
+        if self._device_key and self._resume_handle and self._can_resume and not incomplete and not self._private and not self._tool_tasks:
             resume_cache.put(self.resume_key,self._resume_handle)
         await self.reset_gemini_session()
         if self._identity_monitor:
@@ -599,6 +619,7 @@ async def handle_voice_websocket(websocket: WebSocket) -> None:
                                                if k in {"turn_mode","pause_ms","voice","spoken_language","response_language","transcript_script","brevity"}}
                     key = message.get("tab_id","")
                     session._device_key = key if isinstance(key,str) and re.fullmatch(r"[a-zA-Z0-9-]{10,80}",key) else ""
+                    session._want_resume = message.get("resume") is True
                     session._private = message.get("private_session") is True
                     await session.authenticate(message.get("token", ""), message.get("conversation_id"))
                 except Exception as exc:
