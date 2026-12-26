@@ -57,7 +57,7 @@ def budget(uid,kind,limit):
     col.create_index("expires_at",expireAfterSeconds=0)
     key=uid+":"+kind+":"+now.strftime("%Y%m%d%H")
     try:
-        col.update_one({"_id":key,"count":{"$lt":limit}},{"$inc":{"count":1},"$setOnInsert":{"expires_at":now+timedelta(hours=2)}},upsert=True)
+        col.update_one({"_id":key,"count":{"$lt":limit}},{"$inc":{"count":1},"$setOnInsert":{"user_id":uid,"expires_at":now+timedelta(hours=2)}},upsert=True)
     except DuplicateKeyError: raise core.KnowledgeError("Hourly quota reached. Please try again later.",429)
 
 def owned_chat(uid,cid):
@@ -72,7 +72,7 @@ def purge_conversation_knowledge(uid,cid):
     core.getdb().knowledge_lessons.delete_many({"user_id":uid,"source_chat":cid})
 
 def purge_account_knowledge(uid):
-    for name in ("knowledge_documents","knowledge_lessons","knowledge_interviews"):
+    for name in ("knowledge_documents","knowledge_lessons","knowledge_interviews","knowledge_usage"):
         core.getdb()[name].delete_many({"user_id":uid})
 
 class BoundedRoute(APIRoute):
@@ -158,6 +158,17 @@ def make_knowledge_router(current_user):
         lid=call(learning.store_lesson,uid,d,a.conversation_id) if a.save else None
         return {k:v for k,v in {**d,"lesson_id":lid,"saved":bool(lid)}.items() if k not in {"expected","why"}}
 
+    @api.get("/lessons")
+    def saved_lessons(user=Depends(current_user)):
+        rows=core.getdb().knowledge_lessons.find({"user_id":user["id"]},{"topic":1,"goal":1,"created_at":1}).sort("created_at",-1).limit(80)
+        return {"lessons":[{"id":d["_id"],"topic":d["topic"],"goal":d.get("goal","")} for d in rows]}
+
+    @api.get("/lessons/{lid}")
+    def saved_lesson(lid:str,user=Depends(current_user)):
+        d=core.getdb().knowledge_lessons.find_one({"user_id":user["id"],"_id":lid},{"user_id":0,"expected":0,"why":0})
+        if not d: raise HTTPException(404,"Lesson not found.")
+        return d
+
     @api.post("/lessons/{lid}/attempt")
     def attempt(lid:str,a:Attempt,user=Depends(current_user)):
         call(budget,user["id"],"model",40); return call(learning.attempt,user["id"],lid,a.answer)
@@ -206,6 +217,11 @@ def make_knowledge_router(current_user):
                     raise HTTPException(404,"Interview not found.")
             else: coll.insert_one({"_id":session,"user_id":uid,"role":a.role,"level":a.level,"created_at":core.utc(),"rounds":[data]})
         return {**r,"elapsed_seconds":a.elapsed_seconds,"saved":a.save,"session_id":session}
+
+    @api.get("/interviews")
+    def interviews(user=Depends(current_user)):
+        docs=core.getdb().knowledge_interviews.find({"user_id":user["id"]},{"role":1,"level":1,"created_at":1}).sort("created_at",-1).limit(80)
+        return {"interviews":[{"id":d["_id"],"role":d["role"],"difficulty":d["level"],"created_at":d.get("created_at")} for d in docs]}
 
     @api.get("/interviews/{session}")
     def interview(session:str,user=Depends(current_user)):
