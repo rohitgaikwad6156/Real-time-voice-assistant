@@ -5,6 +5,8 @@ from typing import Literal
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
+from fastapi.routing import APIRoute
+from starlette.requests import Request
 from pydantic import BaseModel, Field, ConfigDict, SecretStr
 from starlette.concurrency import run_in_threadpool
 from app.services import knowledge_core as core, knowledge_provider as provider, knowledge_learning as learning
@@ -73,8 +75,29 @@ def purge_account_knowledge(uid):
     for name in ("knowledge_documents","knowledge_lessons","knowledge_interviews"):
         core.getdb()[name].delete_many({"user_id":uid})
 
+class BoundedRoute(APIRoute):
+    """Limit the streamed request before multipart parsers spool large uploads to disk."""
+    def get_route_handler(self):
+        original=super().get_route_handler()
+        async def bounded(request:Request):
+            maximum=core.MAX_BYTES+96_000 if self.path.endswith(("/documents","/vision")) else 240_000
+            length=request.headers.get("content-length")
+            if length:
+                try: declared=int(length)
+                except ValueError: raise HTTPException(400,"Invalid Content-Length.")
+                if not 0<=declared<=maximum: raise HTTPException(413,"Request exceeds the size limit.")
+            total=0
+            async def receive():
+                nonlocal total
+                event=await request.receive()
+                total+=len(event.get("body",b""))
+                if total>maximum: raise HTTPException(413,"Request exceeds the size limit.")
+                return event
+            return await original(Request(request.scope,receive))
+        return bounded
+
 def make_knowledge_router(current_user):
-    api=APIRouter(prefix="/api/knowledge",tags=["Knowledge studio"])
+    api=APIRouter(prefix="/api/knowledge",tags=["Knowledge studio"],route_class=BoundedRoute)
 
     @api.get("/documents")
     def documents(user=Depends(current_user)):
