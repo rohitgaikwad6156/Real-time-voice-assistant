@@ -833,8 +833,14 @@
       showReminders();
     };
   
-    sidebar.querySelector(".history-logout").onclick = () => {
+    sidebar.querySelector(".history-logout").onclick = async () => {
       closeMobileHistoryDrawer();
+      try {
+        await api("/api/platform/devices/current", {method: "DELETE", keepalive: true});
+      } catch (err) {
+        if (!window.confirm("Server sign-out could not be verified. Sign out on this device only?")) return;
+      }
+      window.dispatchEvent(new Event("voice-assistant:logout"));
       clearStoredSession();
       location.reload();
     };

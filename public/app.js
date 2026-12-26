@@ -82,6 +82,43 @@ let currentVoiceEnergy = 0.0;
 let toolActivityTimer = null;
 let conversationSwitchInProgress = false;
 const BARGE_IN_COOLDOWN_MS = 200;
+let retryCount=0, heartbeat=null, lastPacket=0, reconnectBlocked=false, transportSession=null;
+let stableTimer=null, wantResume=false;
+let captureVersion=0, startingMic=false, pendingTextRequest=null, suppressResponse=null;
+const MAX_BUFFERED_AUDIO = 24000; // 750 ms of mono PCM16 @ 16 kHz; never replay stale frames.
+const tabIdentity = (() => {
+  try {
+    const key='voice.tab.v2';
+    let id=sessionStorage.getItem(key);
+    if (!id) { id=crypto.randomUUID(); sessionStorage.setItem(key,id); }
+    return id;
+  } catch (_) { return ''; }
+})();
+function voiceSettings() {
+  const s=window.VoicePlatform?.getVoiceSettings?.() || {};
+  return {
+    turn_mode:s.turnMode==='push-to-talk'?'push':'auto', pause_ms:Number(s.pauseMs)||650,
+    ...(s.voice?{voice:s.voice}:{}), ...(s.spokenLanguage?{spoken_language:s.spokenLanguage}:{}),
+    ...(s.responseLanguage?{response_language:s.responseLanguage}:{}),
+    ...(s.transcriptScript?{transcript_script:s.transcriptScript}:{}), ...(s.brevity?{brevity:s.brevity}:{})
+  };
+}
+function resetTransportState() {
+  clearTimeout(stableTimer); stableTimer=null;
+  clearInterval(heartbeat); heartbeat=null; transportSession=null; suppressResponse=null;
+  if (audioPlayer) { audioPlayer.stop(); audioPlayer.cancelledTurnIds.clear(); }
+  if (pendingTextRequest) {
+    showToast("Connection lost before confirmation. Check saved history before resending your message.");
+    if (textInput && !textInput.value) textInput.value=pendingTextRequest.text;
+    pendingTextRequest = null;
+  }
+  finalizeUserTurn(); currentAssistantBubble=null;
+}
+window.VOICE_APPLY_REALTIME_SETTINGS=()=>{
+  reconnectBlocked=false; retryCount=0; wantResume=false;
+  if (websocket?.readyState===WebSocket.OPEN) websocket.close(1000,'settings');
+  else initWebSocket();
+};
 
 // Conversation turn state.
 let currentUserBubble = null;
@@ -240,7 +277,9 @@ function showToast(message, isError = true) {
 
   const toast = document.createElement("div");
   toast.className = "toast";
-  toast.innerHTML = `<span>${isError ? "⚠️" : "ℹ️"}</span><span>${message}</span>`;
+  for (const s of [isError ? "⚠️" : "ℹ️", String(message)]) {
+    const span=document.createElement("span"); span.textContent=s; toast.appendChild(span);
+  }
   toastContainer.appendChild(toast);
 
   setTimeout(() => {
@@ -388,7 +427,7 @@ function updateUserTranscriptUI() {
   scrollConversationToBottom();
 }
 
-function appendOrUpdateUserTranscript(incomingText) {
+function appendOrUpdateUserTranscript(incomingText, replace=false) {
   if (!incomingText) return;
   if (!isUserTurnActive) {
     isUserTurnActive = true;
@@ -398,6 +437,7 @@ function appendOrUpdateUserTranscript(incomingText) {
     currentAssistantBubble = null;
   }
 
+  if (replace) { currentUserTranscript=incomingText; updateUserTranscriptUI(); return; }
   const cur = currentUserTranscript;
   const inc = incomingText;
   const curTrim = cur.trim();
@@ -463,12 +503,32 @@ function handleClearConversation() {
 // ------------------------------------------------------------------------------
 // Barge-in
 // ------------------------------------------------------------------------------
+// Browser AEC/noise suppression act first. While speaking, use a slowly
+// adapting residual floor + sustained onset, with 200 ms of buffered prefix.
+class SpeechEchoGate {
+  constructor(){this.floor=.008;this.reset();}
+  reset(){this.frames=[];this.count=0;}
+  accept(frame,rms,playing) {
+    if(!playing){this.reset();if(rms<.025)this.floor=.96*this.floor+.04*rms;return [frame];}
+    this.frames.push(frame);if(this.frames.length>10)this.frames.shift();
+    const threshold=Math.max(.025,3.4*this.floor);
+    if(rms>threshold)this.count++;
+    else {this.count=0;this.floor=.97*this.floor+.03*Math.min(rms,.022);}
+    if(this.count<3)return [];
+    const out=this.frames;this.reset();return out;
+  }
+}
 function handleBargeIn(source = "local") {
   const now = Date.now();
-  if (now - lastBargeInTimestamp < BARGE_IN_COOLDOWN_MS) return;
+  if (source !== "server" && now - lastBargeInTimestamp < BARGE_IN_COOLDOWN_MS) return;
   lastBargeInTimestamp = now;
 
+  if (source==="speech") {
+    suppressResponse=audioPlayer?.currentTurnId || null;
+    window.VoicePlatform?.interruptionDetected?.();
+  }
   if (audioPlayer) audioPlayer.stop();
+  window.VoicePlatform?.playbackStopped?.();
 
   if (currentAssistantBubble) {
     if (!currentAssistantBubble.querySelector(".interrupted-tag")) {
@@ -484,7 +544,7 @@ function handleBargeIn(source = "local") {
 
   setAssistantState("interrupted");
 
-  if (websocket && websocket.readyState === WebSocket.OPEN && source !== "server") {
+  if (websocket && websocket.readyState === WebSocket.OPEN && source !== "server" && source !== "speech" && source !== "text_input") {
     try {
       websocket.send(JSON.stringify({ type: "interrupt" }));
     } catch (err) {
@@ -509,8 +569,15 @@ function clearReconnectTimer() {
   }
 }
 
-function scheduleReconnect(delayMs = 2500) {
-  if (conversationSwitchInProgress || reconnectTimer !== null) return;
+function scheduleReconnect() {
+  if (reconnectBlocked || conversationSwitchInProgress || reconnectTimer !== null) return;
+  if (retryCount >= 6) {
+    setConnectionState("disconnected","Offline · press Start to reconnect");
+    if(recordButton)recordButton.disabled=false;
+    return;
+  }
+  const delayMs=Math.min(20000,500 * 2 ** retryCount++)*(.7+.6*Math.random());
+  setConnectionState("connecting", "Reconnecting ("+retryCount+"/6)…");
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     initWebSocket();
@@ -553,7 +620,7 @@ function initWebSocket() {
       setConnectionState("connecting", "Authenticating...");
       setControlsEnabled(false);
       socket.send(JSON.stringify({
-        type: "auth",
+        type: "auth", protocol:2, tab_id:tabIdentity, voice_settings:voiceSettings(), resume:wantResume,
         token: config.AUTH_TOKEN,
         conversation_id: config.CONVERSATION_ID,
       }));
@@ -562,6 +629,7 @@ function initWebSocket() {
     socket.onmessage = (event) => {
       if (websocket !== socket || conversationSwitchInProgress) return;
       try {
+        lastPacket=Date.now();
         handleServerMessage(JSON.parse(event.data));
       } catch (err) {
         console.warn("[WebSocket] Non-JSON message:", event.data);
@@ -579,13 +647,17 @@ function initWebSocket() {
       if (websocket !== socket) return;
       websocket = null;
 
+      wantResume=!!transportSession && !reconnectBlocked && !conversationSwitchInProgress && event.reason!=="settings";
+      resetTransportState();
       if (conversationSwitchInProgress) return;
 
       console.warn("[WebSocket] Disconnected code:", event.code);
-      if (isStreaming) stopStreaming();
+      if (isStreaming || startingMic) stopStreaming();
+      setControlsEnabled(false);
       setConnectionState("disconnected", "Disconnected");
       setAssistantState("idle");
-      scheduleReconnect(2500);
+      if (reconnectBlocked && ![1008,4401].includes(event.code) && recordButton) recordButton.disabled=false;
+      scheduleReconnect();
     };
   } catch (err) {
     if (websocket === socket) websocket = null;
@@ -598,6 +670,7 @@ function initWebSocket() {
 }
 
 function beginConversationSwitch() {
+  wantResume=false; resetTransportState(); captureVersion++; startingMic=false; reconnectBlocked=false; retryCount=0;
   conversationSwitchInProgress = true;
   clearReconnectTimer();
   setControlsEnabled(false);
@@ -679,8 +752,33 @@ window.VOICE_APP_SYNC_TURN_COUNT = (count) => {
 function handleServerMessage(message) {
   if (conversationSwitchInProgress) return;
 
+  if (message.session_id && transportSession && message.session_id !== transportSession) return;
+  if (message.type === "text_ack") {
+    if (pendingTextRequest?.id===message.request_id) {
+      if (message.state!=="accepted") { showToast("Delivery unconfirmed. Check history before sending again."); textInput.value=pendingTextRequest.text; }
+      pendingTextRequest=null;
+    }
+    return;
+  }
+  if (suppressResponse && message.response_id === suppressResponse && ["audio","text","transcript"].includes(message.type) && message.role!=="user") return;
   if (message.type === "status") {
+    if (message.status === 'pong') return;
+    if (message.status==='connected') transportSession=message.session_id;
+    if (message.status==='reconnecting') { setConnectionState("connecting","Restoring voice session…"); return; }
+    if (message.status==='budget_limit' || message.status==='idle_timeout') {
+      reconnectBlocked=true; showToast(message.message||"Session paused.");
+      if(recordButton)recordButton.disabled=false;
+      return;
+    }
     if (message.status === "authenticated" || message.status === "ready") {
+      if(retryCount>0)window.VoicePlatform?.metric?.("reconnect_success",1);
+      clearTimeout(stableTimer); stableTimer=setTimeout(()=>{retryCount=0;},15000);
+      reconnectBlocked=false; clearInterval(heartbeat); lastPacket=Date.now();
+      heartbeat=setInterval(()=>{
+        if(websocket?.readyState!==WebSocket.OPEN)return;
+        if(Date.now()-lastPacket>70000){websocket.close(4000,"heartbeat");return;}
+        if(websocket.bufferedAmount<MAX_BUFFERED_AUDIO)websocket.send(JSON.stringify({type:"ping"}));
+      },20000);
       setConnectionState("connected", "Connected");
       setAssistantState(isStreaming ? "listening" : "idle");
       setControlsEnabled(true);
@@ -688,7 +786,7 @@ function handleServerMessage(message) {
       setConnectionState("connecting", "Authenticating...");
       setControlsEnabled(false);
     } else if (message.status === "streaming") {
-      setAssistantState("listening", `Listening (${chunksSent} chunks sent)`);
+      setAssistantState("listening");
     } else if (message.status === "stopped") {
       setAssistantState("idle", "Streaming paused");
     } else if (message.status === "error") {
@@ -696,21 +794,19 @@ function handleServerMessage(message) {
       setAssistantState("error", message.message);
       if (isStreaming) stopStreaming();
     } else if (message.status === "auth_error" || message.status === "auth_required") {
+      reconnectBlocked=true;
       const authMessage = message.message || "Authentication is required.";
       showToast(authMessage);
       setControlsEnabled(false);
       setConnectionState("disconnected", "Sign in required");
       if (isStreaming) stopStreaming();
-      if (websocket) websocket.close(1000, "Authentication required");
+      if (websocket) websocket.close(4401, "Authentication required");
       if (typeof window.VOICE_HANDLE_AUTH_FAILURE === "function") {
         window.VOICE_HANDLE_AUTH_FAILURE(authMessage);
       }
     }
   } else if (message.type === "interrupted") {
-    if (isStreaming && currentVoiceEnergy > 0.03) {
-      if (audioPlayer) audioPlayer.stop(message.turn_id);
-      handleBargeIn("server");
-    }
+    handleBargeIn("server"); suppressResponse=null; finalizeUserTurn();
   } else if (message.type === "transcript") {
     const role = (message.role || "user").toLowerCase();
     const text = message.text || "";
@@ -724,7 +820,7 @@ function handleServerMessage(message) {
       }
 
       setAssistantState("listening");
-      appendOrUpdateUserTranscript(text);
+      appendOrUpdateUserTranscript(text, message.operation==="replace");
       if (message.is_final) {
         if (currentUserBubble) currentUserBubble.classList.remove("turn-interim");
         setAssistantState("thinking");
@@ -732,7 +828,7 @@ function handleServerMessage(message) {
     } else {
       finalizeUserTurn();
       const bubble = getOrCreateAssistantBubble();
-      bubble.textContent += text;
+      bubble.textContent = message.operation==="replace" ? text : bubble.textContent + text;
     }
     scrollConversationToBottom();
   } else if (message.type === "text") {
@@ -746,7 +842,7 @@ function handleServerMessage(message) {
       const player = getOrCreateAudioPlayer();
       if (!player) return;
       try {
-        player.playChunk(base64ToArrayBuffer(message.data), message.turn_id);
+        player.playChunk(base64ToArrayBuffer(message.data), message.response_id||message.turn_id);
       } catch (err) {
         console.error("[AudioPlayer] Playback error:", err);
       }
@@ -771,9 +867,13 @@ function handleServerMessage(message) {
 
     showToolActivity(icon, toolLabel, 0);
     const bubble = getOrCreateAssistantBubble();
-    bubble.innerHTML += ` <span class="tool-chip">${icon} ${toolLabel}</span>`;
+    const chip=document.createElement("span"); chip.className="tool-chip";
+    chip.textContent=icon+" "+toolLabel; bubble.appendChild(chip);
     scrollConversationToBottom();
   } else if (message.type === "tool_result") {
+    window.VoicePlatform?.onServerMessage?.(message);
+    window.dispatchEvent(new CustomEvent("voice:tool-result",{detail:{name:message.name,result:message.result}}));
+    window.dispatchEvent(new CustomEvent("voice-assistant:server-event",{detail:message}));
     const toolName = message.name || "Tool";
     const res = message.result || {};
     let summaryText = `✓ ${toolName} completed`;
@@ -789,9 +889,13 @@ function handleServerMessage(message) {
       summaryText = `✓ Found ${res.count || 0} note(s) matching "${res.query || ""}"`;
       icon = "📝";
     }
+    if (res.error || res.success===false || ["failed","unknown","pending","needs_confirmation"].includes(res.status)) {
+      summaryText=String(res.message || res.error || res.status || "Action not confirmed");
+    }
     showToolActivity(icon, summaryText, 3500);
   } else if (message.type === "turn_complete") {
     finalizeUserTurn();
+    if (message.response_id === suppressResponse) suppressResponse=null;
     currentAssistantBubble = null;
     if (currentAssistantState !== "speaking" && currentAssistantState !== "interrupted") {
       setAssistantState(isStreaming ? "listening" : "idle");
@@ -806,6 +910,8 @@ function handleServerMessage(message) {
 // Microphone streaming
 // ------------------------------------------------------------------------------
 async function startStreaming() {
+  if (startingMic || isStreaming || window.VoicePlatform?.isMuted?.()) return;
+  if(reconnectBlocked || retryCount>=6){reconnectBlocked=false;retryCount=0;}
   if (conversationSwitchInProgress) {
     showToast("Conversation is switching. Please wait a moment...", false);
     return;
@@ -840,30 +946,39 @@ async function startStreaming() {
   if (textInput) textInput.value = "";
   chunksSent = 0;
 
+  const socket=websocket; const gen=++captureVersion;
+  startingMic=true;
+  streamer.deviceId=window.VoicePlatform?.getMicDeviceId?.() || '';
+  const guard=new SpeechEchoGate(); let activeSpeech=0, quiet=0, markedEnd=false;
   try {
-    websocket.send(JSON.stringify({ type: "start_audio" }));
-    await streamer.start((pcmChunk) => {
-      if (conversationSwitchInProgress) return;
-      if (websocket && websocket.readyState === WebSocket.OPEN) {
-        if (audioPlayer && audioPlayer.isPlaying) return;
-        websocket.send(pcmChunk);
-        chunksSent++;
-        if (chunksSent % 20 === 0 && currentAssistantState === "listening") {
-          setAssistantState("listening", `Listening (${chunksSent} chunks sent)`);
-        }
+    await streamer.start((pcmChunk,rms) => {
+      if (gen!==captureVersion || socket!==websocket || socket.readyState!==WebSocket.OPEN || !isStreaming) return;
+      if (window.VoicePlatform?.isMuted?.() || socket.bufferedAmount+pcmChunk.byteLength>MAX_BUFFERED_AUDIO) {
+        guard.reset();return;
+      }
+      if (rms>.018){activeSpeech++;quiet=0;markedEnd=false;}
+      else if(activeSpeech>=3 && ++quiet>=8 && !markedEnd){window.VoicePlatform?.speechEnded?.();markedEnd=true;activeSpeech=0;}
+      const playing=!!audioPlayer?.isPlaying, manual=voiceSettings().turn_mode==="push";
+      const frames=guard.accept(pcmChunk,rms,playing && !manual);
+      if (playing && frames.length) handleBargeIn("speech");
+      for (const frame of frames) {
+        if(socket.bufferedAmount+frame.byteLength>MAX_BUFFERED_AUDIO)break;
+        socket.send(frame); ++chunksSent;
       }
     });
-
+    if (gen!==captureVersion || websocket!==socket || !streamer.isRecording) return;
+    socket.send(JSON.stringify({ type: "start_audio" }));
     isStreaming = true;
     setAssistantState("listening");
   } catch (err) {
     console.error("[Microphone] Error starting stream:", err);
     showToast(err.message || "Failed to access microphone.");
     stopStreaming();
-  }
+  } finally { if(gen===captureVersion)startingMic=false; }
 }
 
 function stopStreaming() {
+  ++captureVersion; startingMic=false;
   if (audioStreamer) audioStreamer.stop();
   if (websocket && websocket.readyState === WebSocket.OPEN && !conversationSwitchInProgress) {
     try { websocket.send(JSON.stringify({ type: "stop_audio" })); } catch (_) {}
@@ -893,20 +1008,16 @@ async function handleToggleStreaming() {
 // Text input
 // ------------------------------------------------------------------------------
 async function handleSendText() {
-  if (isSendingText || conversationSwitchInProgress) return;
+  if (isSendingText || conversationSwitchInProgress) return false;
+  if(pendingTextRequest){showToast("Wait for confirmation of your last message.");return false;}
 
-  try {
-    await ensureAudioPlayerReady();
-  } catch (err) {
-    showToast(err.message || "Audio is not ready yet.");
-    return;
-  }
+  // Text input must still work if audio playback is denied or unavailable.
+  try { await ensureAudioPlayerReady(); } catch (_) { /* captions remain available */ }
 
   const text = (textInput?.value || "").trim();
   if (!text) return;
-  if (textInput) textInput.value = "";
 
-  if (websocket && websocket.readyState === WebSocket.OPEN) {
+  if (websocket && websocket.readyState === WebSocket.OPEN && transportSession) {
     isSendingText = true;
     try {
       if (audioPlayer && audioPlayer.isPlaying) handleBargeIn("text_input");
@@ -923,8 +1034,10 @@ async function handleSendText() {
       currentAssistantBubble = null;
 
       setAssistantState("thinking", "Sending prompt...");
-      websocket.send(JSON.stringify({ type: "text", text }));
+      const id=crypto.randomUUID(); pendingTextRequest={id,text};
+      websocket.send(JSON.stringify({ type: "text", text, request_id:id }));
       scrollConversationToBottom();
+      return true;
     } finally {
       isSendingText = false;
       if (textInput) textInput.value = "";
@@ -935,6 +1048,13 @@ async function handleSendText() {
   showToast("WebSocket is not connected. Attempting reconnect...");
   initWebSocket();
 }
+
+window.VOICE_KNOWLEDGE_SEND_TEXT=async(text)=>{
+  if (typeof text!=='string' || !text.trim() || text.length>10000 || !textInput || pendingTextRequest ||
+      websocket?.readyState!==WebSocket.OPEN || !transportSession) return false;
+  textInput.value=text;
+  return !!await handleSendText();
+};
 
 function handleTextFormSubmit(event) {
   event.preventDefault();
@@ -959,7 +1079,7 @@ function bindEventListeners() {
   eventListenersBound = true;
 
   if (clearConversationBtn) clearConversationBtn.addEventListener("click", handleClearConversation);
-  if (recordButton) recordButton.addEventListener("click", handleToggleStreaming);
+  if (recordButton) recordButton.addEventListener("click", ()=>{if(voiceSettings().turn_mode!=="push")handleToggleStreaming();});
   if (voiceOrb) voiceOrb.addEventListener("click", handleToggleStreaming);
   if (textButton) textButton.addEventListener("click", handleSendText);
   if (textForm) textForm.addEventListener("submit", handleTextFormSubmit);

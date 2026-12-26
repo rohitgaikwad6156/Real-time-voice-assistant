@@ -145,3 +145,35 @@ The normal suite mocks network failures and redirects legacy SQLite writes to te
 - WebSocket JWTs are carried in the first message to avoid leaking them through URL logs.
 - Only explicit frontend origins receive CORS access; add preview origins deliberately through configuration instead of accepting every `*.vercel.app` domain.
 - Notes created before the MongoDB migration are not automatically copied from the legacy SQLite database.
+
+## Advanced assistant upgrade (v3)
+
+The upgraded branch extends the existing Gemini Live / FastAPI / MongoDB app with:
+
+- AudioWorklet capture, bounded PCM queues, echo-aware interruption, turn IDs, reconnect and history restore; language, voice and turn preferences.
+- Personal workspace with editable notes, explicitly confirmed memories, conversation search and summaries, reminders and recurring tasks, scheduled daily briefing, goals and mode selection.
+- Knowledge studio for document/page retrieval, PDF/text upload, explicit screen snapshots/image questions, source-linked answers, study and interview exercises, and bounded GitHub code-file review.
+- Separately authorized Google Calendar and Gmail actions with human preview/confirmation, persisted workflows and execution receipts; shared usage limits and usage/health endpoints.
+- Accessible workspace controls, optional installable web app, browser push, foreground wake phrase, limited offline drafts/notes, device controls, and telemetry.
+
+The existing backend and frontend remain the canonical entrypoints. Optional provider integrations must be configured separately; Google sign-in does not authorize Calendar/Gmail. The browser cannot promise background wake-word listening or offline inferencing. No raw microphone recordings are stored by the new realtime path.
+
+### Local integrated setup
+
+```bash
+python -m venv .venv
+source .venv/bin/activate     # Windows: .venv\\Scripts\\Activate.ps1
+pip install -r requirements-dev.txt
+# Put a real isolated MongoDB URI, JWT secret and Gemini key in a local .env.
+# Load these via `uvicorn --env-file .env` or your process environment.
+SERVE_FRONTEND=1 uvicorn app.main:app --env-file .env --host 127.0.0.1 --port 10000
+# Open http://127.0.0.1:10000/index.html
+```
+
+For independent scheduled reminders, start `python -m app.personal.worker` with the same protected environment and database. On Render, the worker blueprint is a sample, not an automatically provisioned paid service. Push needs a browser permission and VAPID keys. A recurring reminder can be delivered to the stored inbox even if the device is offline; operating-system notification timing is not guaranteed.
+
+See [personal workspace](docs/personal-workspace.md), [connected actions](docs/connected-actions.md), and the [upgrade verification checklist](docs/upgrade-verification.md). Set a supported, validated non-Live Gemini model for `KNOWLEDGE_TEXT_MODEL` / `KNOWLEDGE_VISION_MODEL`; without the text model document search returns excerpts rather than fabricated answers. OCR of scanned PDF pages also requires installed Tesseract language packs. Optional local sentence-transformers with an operator-provisioned model directory enable broader semantic search; no model is downloaded automatically. Web search is opt-in through `BRAVE_SEARCH_API_KEY`.
+
+### Safety and deployment
+
+Run all deterministic tests and the browser smoke suite before promoting. Configure independent test accounts and provider budget limits before any live Gemini, Google, or push trial. Never put OAuth credentials, VAPID private keys, or API keys in GitHub. Existing free-text reminders must be given a concrete future time before they can be delivered; no bulk rewrite is performed.

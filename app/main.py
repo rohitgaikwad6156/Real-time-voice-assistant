@@ -1,3 +1,4 @@
+import hashlib
 import logging
 import os
 import re
@@ -8,7 +9,8 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, EmailStr, Field
 from pymongo.errors import DuplicateKeyError
 
@@ -39,7 +41,7 @@ from app.services.rate_limiter import rate_limiter
 
 logging.getLogger(__name__).info("Google OAuth client configured: %s", bool(get_google_client_id()))
 
-app = FastAPI(title="AI Voice Assistant Backend", version="2.1.0")
+app = FastAPI(title="AI Voice Assistant Backend", version="3.0.0")
 
 _voice_runtime_warmup_started = False
 _voice_runtime_warmup_lock = threading.Lock()
@@ -101,7 +103,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -138,6 +140,19 @@ MAX_AUDIO_UPLOAD_BYTES = 15 * 1024 * 1024
 SAFE_AUDIO_FILENAME = re.compile(r"^[0-9a-f]{32}\.mp3$")
 
 
+def user_audio_dir(user_id: str) -> Path:
+    # Scope artifacts by authenticated ownership, never use an untrusted path.
+    return Path("data/audio") / hashlib.sha256(str(user_id).encode("utf-8")).hexdigest()
+
+
+def retain_owned_audio(path: Path, user_id: str) -> Path:
+    directory = user_audio_dir(user_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{uuid4().hex}.mp3"
+    path.replace(target)
+    return target
+
+
 def enforce_rate_limit(request: Request, scope: str, limit: int, window_seconds: int) -> None:
     client_host = request.client.host if request.client else "unknown"
     allowed, retry_after = rate_limiter.check(f"{scope}:{client_host}", limit, window_seconds)
@@ -151,6 +166,11 @@ def enforce_rate_limit(request: Request, scope: str, limit: int, window_seconds:
 
 def build_auth_response(user, token: str):
     """Return everything the frontend needs to enter the app in one response."""
+    from app.services.platform_sessions import ensure_session
+    try:
+        ensure_session(token, user["id"], decode_access_token(token)["exp"])
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail="Account or session no longer available.") from exc
     conversations = list_conversations(user["id"])
     if conversations:
         active = conversations[0]
@@ -177,6 +197,11 @@ def current_user(authorization: Optional[str] = Header(default=None)):
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     if not user:
         raise HTTPException(status_code=401, detail="User account not found.")
+    from app.services.platform_sessions import ensure_session
+    try:
+        ensure_session(token, user["id"], payload["exp"])
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail="Session expired or signed out.") from exc
     return user
 
 
@@ -203,7 +228,12 @@ def health():
 
 @app.get("/ready")
 def ready():
-    return {"status": "ok", "database": database_status()}
+    db_status = database_status()
+    live_ready = bool(db_status.get("connected"))
+    return JSONResponse(
+        status_code=200 if live_ready else 503,
+        content={"status": "ok" if live_ready else "degraded", "database": db_status},
+    )
 
 
 @app.post("/api/auth/register")
@@ -349,7 +379,10 @@ def reminders(user=Depends(current_user)):
 def add_reminder(request: ReminderRequest, user=Depends(current_user)):
     if not request.title.strip() or not request.remind_at.strip():
         raise HTTPException(status_code=400, detail="Title and reminder time are required.")
-    return {"reminder": create_user_reminder(user["id"], request.title, request.remind_at)}
+    try:
+        return {"reminder": create_user_reminder(user["id"], request.title, request.remind_at)}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.websocket("/ws/voice")
@@ -369,7 +402,7 @@ def text_pipeline(request: TextRequest, http_request: Request, user=Depends(curr
     try:
         from app.services.voice_pipeline import answer_from_text, generate_speech
         answer = answer_from_text(text)
-        audio = generate_speech(answer)
+        audio = retain_owned_audio(generate_speech(answer), user["id"])
         return {"transcript": text, "answer": answer, "audio_url": f"/api/audio/{audio.name}"}
     except RuntimeError as err:
         raise HTTPException(status_code=503, detail=str(err))
@@ -400,7 +433,7 @@ async def voice_pipeline(
                 output.write(chunk)
         transcript = transcribe_audio(temp)
         answer = answer_from_text(transcript)
-        output = generate_speech(answer)
+        output = retain_owned_audio(generate_speech(answer), user["id"])
         return {"transcript": transcript, "answer": answer, "audio_url": f"/api/audio/{output.name}"}
     except RuntimeError as err:
         raise HTTPException(status_code=503, detail=str(err))
@@ -412,7 +445,25 @@ async def voice_pipeline(
 def get_audio(filename: str, user=Depends(current_user)):
     if not SAFE_AUDIO_FILENAME.fullmatch(filename):
         raise HTTPException(status_code=404, detail="Audio not found.")
-    path = Path("data/audio") / filename
+    path = user_audio_dir(user["id"]) / filename
     if not path.exists():
         raise HTTPException(status_code=404, detail="Audio not found.")
     return FileResponse(path, media_type="audio/mpeg", filename=filename)
+
+
+# Feature routers share the same authenticated ownership dependency.
+from app.personal.api import router_for as personal_router
+from app.routers.knowledge import make_knowledge_router
+from app.routers.actions import make_action_router
+from app.routers.platform import build_router as platform_router
+
+app.include_router(personal_router(current_user))
+app.include_router(make_knowledge_router(current_user))
+app.include_router(make_action_router(current_user))
+app.include_router(platform_router(current_user))
+
+# Optional same-origin development frontend; keep API routing above the mount.
+# Selecting this does not change deployment routing or expose generated files.
+if os.getenv("SERVE_FRONTEND", "").lower() in {"1", "true", "yes"}:
+    public = Path(__file__).resolve().parent.parent / "public"
+    app.mount("/", StaticFiles(directory=public, html=True), name="frontend")

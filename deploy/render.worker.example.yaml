@@ -1,0 +1,12 @@
+# Optional persistent worker. This can incur hosting charges; do not auto-apply.
+services:
+  - type: worker
+    name: voice-assistant-reminder-worker
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m app.personal.worker
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: MONGODB_DB_NAME
+        value: voice_assistant

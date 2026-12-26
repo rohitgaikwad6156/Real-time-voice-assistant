@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
+from uuid import uuid4
 
 import jwt
 from passlib.context import CryptContext
@@ -34,6 +35,7 @@ def create_access_token(user_id: str, email: str) -> str:
     now = datetime.now(timezone.utc)
     payload: Dict[str, Any] = {
         "sub": user_id,
+        "jti": uuid4().hex,
         "email": email,
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=minutes)).timestamp()),
@@ -43,7 +45,7 @@ def create_access_token(user_id: str, email: str) -> str:
 
 def decode_access_token(token: str) -> Dict[str, Any]:
     try:
-        payload = jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
+        payload = jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM], options={"require": ["sub", "exp"]})
     except jwt.PyJWTError as exc:
         raise ValueError("Invalid or expired authentication token.") from exc
     if not payload.get("sub"):

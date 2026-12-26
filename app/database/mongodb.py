@@ -77,16 +77,30 @@ def get_database() -> Database:
             appName="real-time-voice-assistant",
         )
         _client.admin.command("ping")
-        _db = _client[db_name]
+        candidate_db = _client[db_name]
 
         if not _indexes_ready:
-            _db.users.create_index([("email", ASCENDING)], unique=True)
-            _db.conversations.create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
-            _db.messages.create_index([("conversation_id", ASCENDING), ("created_at", ASCENDING)])
-            _db.messages.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
-            _db.reminders.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
-            _db.notes.create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
+            candidate_db.users.create_index([("email", ASCENDING)], unique=True)
+            candidate_db.conversations.create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
+            candidate_db.messages.create_index([("conversation_id", ASCENDING), ("created_at", ASCENDING)])
+            candidate_db.messages.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
+            candidate_db.reminders.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
+            candidate_db.notes.create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
+            candidate_db.personal_settings.create_index("user_id", unique=True)
+            candidate_db.memories.create_index([("user_id", 1), ("key", 1)], unique=True)
+            candidate_db.personal_proposals.create_index("expires_at", expireAfterSeconds=0)
+            candidate_db.personal_proposals.create_index([("user_id", 1), ("status", 1)])
+            candidate_db.projects.create_index([("user_id", 1), ("updated_at", -1)])
+            candidate_db.reminders.create_index([("status", 1), ("due_at", 1)])
+            candidate_db.reminders.create_index([("user_id", 1), ("inbox.id", 1)])
+            candidate_db.personal_settings.create_index([("briefing_enabled", 1), ("last_briefing_date", 1)])
+            for collection in (candidate_db.notes, candidate_db.reminders):
+                collection.create_index([("user_id", 1), ("dedupe_key", 1)], unique=True,
+                    partialFilterExpression={"dedupe_key": {"$type": "string"}})
+            from app.routers.platform import init_indexes
+            init_indexes(candidate_db)
             _indexes_ready = True
+        _db = candidate_db
 
         return _db
 
@@ -120,7 +134,7 @@ def database_status() -> Dict[str, Any]:
     if not configured:
         return {"configured": False, "connected": False}
     try:
-        get_database()
+        get_database().command("ping")
         return {"configured": True, "connected": True}
     except Exception as exc:
         logger.warning("MongoDB readiness check failed: %s", type(exc).__name__)
@@ -273,7 +287,16 @@ def delete_conversation(user_id: str, conversation_id: str) -> bool:
         "conversation_id": conversation_id,
     })
     result = db.conversations.delete_one({"_id": oid, "user_id": user_id})
+    if result.deleted_count:
+        purge_chat_derivatives(db, user_id, conversation_id)
     return result.deleted_count == 1
+
+
+def purge_chat_derivatives(db, user_id: str, conversation_id: str) -> None:
+    # Lessons and finished receipts derive from the deleted chat. Retain an
+    # opaque running receipt only until its already-started write settles.
+    db.knowledge_lessons.delete_many({"user_id": user_id, "source_chat": conversation_id})
+    db.voice_tool_runs.delete_many({"user_id": user_id, "conversation_id": conversation_id, "status": "finished"})
 
 
 # ----------------------------- Messages -------------------------------
@@ -296,6 +319,24 @@ def save_message(user_id: str, conversation_id: str, role: str, text: str) -> Op
     result = db.messages.insert_one(doc)
     doc["_id"] = result.inserted_id
     _maybe_update_conversation_metadata(user_id, conversation_id, role, clean)
+    if role == "assistant":
+        # Extractive, not model-generated: only the latest completed response refreshes the summary.
+        owned = {"user_id": user_id, "conversation_id": conversation_id}
+        sample = list(db.messages.find(owned, {"text": 1, "role": 1}).sort("_id", DESCENDING).limit(24))
+        head = list(db.messages.find(owned, {"text": 1, "role": 1}).sort("_id", ASCENDING).limit(3))
+        # Preserve context from before the recent-turn window, rather than summarising
+        # the same few turns the session will already replay. This is bounded/extractive.
+        recent_ids = {x["_id"] for x in sample[:12]}
+        older = {x["_id"]: x for x in head + list(reversed(sample[12:16])) if x["_id"] not in recent_ids}
+        def extract(rows):
+            return " • ".join(x.get("role", "speaker")+": "+" ".join(x.get("text","").split())[:180] for x in rows)[:1500]
+        preview = {x["_id"]: x for x in head + list(reversed(sample[:4]))}
+        db.conversations.update_one(
+            {"_id": _oid(conversation_id), "user_id": user_id,
+             "$or": [{"summary_last_id": {"$exists": False}}, {"summary_last_id": {"$lt": result.inserted_id}}]},
+            {"$set": {"summary": extract(preview.values()), "context_summary": extract(older.values()),
+                      "summary_source_ids": [str(i) for i in preview], "summary_last_id": result.inserted_id, "summary_version": 2}},
+        )
     return _serialize(doc)
 
 
@@ -322,31 +363,23 @@ def delete_conversation_messages(user_id: str, conversation_id: str) -> Optional
         "user_id": user_id,
         "conversation_id": conversation_id,
     })
+    db.conversations.update_one({"_id": _oid(conversation_id), "user_id": user_id},
+        {"$unset": {"summary": "", "context_summary": "", "summary_source_ids": "", "summary_last_id": "", "summary_version": ""},
+         "$set": {"ai_title_generated": False, "title": "New conversation"}})
+    purge_chat_derivatives(db, user_id, conversation_id)
     return int(result.deleted_count)
 
 
 # ----------------------------- Reminders ------------------------------
 
 def create_user_reminder(user_id: str, title: str, remind_at: str) -> Dict[str, Any]:
-    db = get_database()
-    now = _now()
-    doc = {
-        "user_id": user_id,
-        "title": title.strip(),
-        "remind_at": remind_at.strip(),
-        "status": "pending",
-        "created_at": now,
-        "updated_at": now,
-    }
-    result = db.reminders.insert_one(doc)
-    doc["_id"] = result.inserted_id
-    return _serialize(doc) or {}
+    from app.personal.service import add_reminder
+    return add_reminder(user_id, {"title": title, "remind_at": remind_at})
 
 
 def list_user_reminders(user_id: str, limit: int = 100) -> List[Dict[str, Any]]:
-    db = get_database()
-    cursor = db.reminders.find({"user_id": user_id}).sort("created_at", DESCENDING).limit(max(1, min(limit, 200)))
-    return [_serialize(doc) or {} for doc in cursor]
+    from app.personal.service import reminders
+    return reminders(user_id)[:max(1, min(limit, 150))]
 
 
 # ------------------------------- Notes --------------------------------

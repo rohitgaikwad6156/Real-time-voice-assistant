@@ -1,0 +1,24 @@
+{
+  "id": "/",
+  "name": "Real-Time Voice Assistant",
+  "short_name": "Voice Assistant",
+  "start_url": "/index.html",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#101c24",
+  "theme_color": "#152d38",
+  "icons": [
+    {
+      "src": "/icons/voice-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/voice-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

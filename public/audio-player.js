@@ -48,6 +48,7 @@ class AudioPlayer {
 
     this.onPlaybackStarted = options.onPlaybackStarted || null;
     this.onPlaybackEnded = options.onPlaybackEnded || null;
+    this._firstAudibleTimer=null;
     this._idleCheckTimer = null;
     this._underrunCount = 0;
   }
@@ -147,6 +148,8 @@ class AudioPlayer {
 
       const sourceNode = this.audioContext.createBufferSource();
       sourceNode.buffer = audioBuffer;
+      const rate = Math.max(.7, Math.min(1.5, Number(window.VoicePlatform?.getVoiceSettings?.()?.playbackRate) || 1));
+      sourceNode.playbackRate.value = rate;
       sourceNode.connect(this.audioContext.destination);
 
       const currentTime = this.audioContext.currentTime;
@@ -161,6 +164,7 @@ class AudioPlayer {
         // rather than restarting each newly-arrived chunk with a tiny 15 ms gap.
         startTime = currentTime + this.rebufferSeconds;
         this._underrunCount += 1;
+        window.VoicePlatform?.metric?.("playback_underrun",1);
         if (this._underrunCount <= 3 || this._underrunCount % 10 === 0) {
           console.debug("[AudioPlayer] Network jitter underrun; rebuffering", {
             count: this._underrunCount,
@@ -172,8 +176,9 @@ class AudioPlayer {
         startTime = this.nextPlayTime;
       }
 
+      if(startTime-currentTime>6 || this.activeSources.size>300){sourceNode.disconnect();return;}
       sourceNode.start(startTime);
-      this.nextPlayTime = startTime + audioBuffer.duration;
+      this.nextPlayTime = startTime + audioBuffer.duration / rate;
       this.activeSources.add(sourceNode);
       if (turnId !== null && turnId !== undefined) this.currentTurnId = turnId;
 
@@ -185,6 +190,8 @@ class AudioPlayer {
       if (!this.isPlaying) {
         this.isPlaying = true;
         if (this.onPlaybackStarted) this.onPlaybackStarted();
+        clearTimeout(this._firstAudibleTimer);
+        this._firstAudibleTimer=setTimeout(()=>window.VoicePlatform?.firstPlayback?.(),Math.max(0,(startTime-currentTime)*1000));
       }
 
       sourceNode.onended = () => {
@@ -234,6 +241,7 @@ class AudioPlayer {
    * @param {number|string|null} [turnId]
    */
   stop(turnId = null) {
+    clearTimeout(this._firstAudibleTimer);
     clearTimeout(this._idleCheckTimer);
     this._idleCheckTimer = null;
 

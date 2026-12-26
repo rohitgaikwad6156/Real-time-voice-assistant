@@ -22,6 +22,9 @@ class ToolDefinition:
     description: str
     parameters: types.Schema
     func: Callable[..., Dict[str, Any]]
+    read_only: bool = False
+    timeout_seconds: float = 12.0
+    requires_user: bool = True
 
     def to_function_declaration(self) -> types.FunctionDeclaration:
         """Convert to official Google GenAI FunctionDeclaration."""
@@ -105,8 +108,9 @@ REMINDER_SCHEMA = types.Schema(
         ),
         "remind_at": types.Schema(
             type=types.Type.STRING,
-            description="Target date and time for the reminder, e.g. 'tomorrow at 7 PM', 'at 5:00 PM', 'in 15 minutes'.",
+            description="Concrete date and time, preferably ISO 8601 with timezone; relative dates may require confirmation.",
         ),
+        "recurrence": types.Schema(type=types.Type.STRING, enum=["none", "daily", "weekly"], description="Repeat schedule, default none."),
     },
     required=["title", "remind_at"],
 )
@@ -128,7 +132,7 @@ NOTES_SCHEMA = types.Schema(
 
 
 def create_default_registry() -> ToolRegistry:
-    """Create and populate the default registry with the 3 required tools."""
+    """Create the default registry, including core and optional capability modules."""
     registry = ToolRegistry()
 
     # 1. get_weather
@@ -138,6 +142,8 @@ def create_default_registry() -> ToolRegistry:
             description="Retrieve current weather report for a given location.",
             parameters=WEATHER_SCHEMA,
             func=get_weather,
+            read_only=True,
+            requires_user=False,
         )
     )
 
@@ -145,9 +151,10 @@ def create_default_registry() -> ToolRegistry:
     registry.register(
         ToolDefinition(
             name="create_reminder",
-            description="Create a new reminder with title, scheduled time or delay, and priority.",
+            description="Propose a reminder at a concrete time. The user must confirm the proposal before scheduling.",
             parameters=REMINDER_SCHEMA,
             func=create_reminder,
+            requires_user=False,
         )
     )
 
@@ -158,9 +165,17 @@ def create_default_registry() -> ToolRegistry:
             description="Search personal notes by keywords or topic phrases.",
             parameters=NOTES_SCHEMA,
             func=search_notes,
+            read_only=True,
+            requires_user=False,
         )
     )
 
+    from app.personal.voice import register_personal_tools
+    from app.tools.knowledge import register_knowledge_tools
+    from app.tools.connected_actions import register_action_tools
+    register_personal_tools(registry)
+    register_knowledge_tools(registry)
+    register_action_tools(registry)
     return registry
 
 
