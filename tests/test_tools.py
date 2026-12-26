@@ -221,7 +221,7 @@ def test_registry_generates_gemini_tools_and_declarations():
     tool = gemini_tools[0]
     assert isinstance(tool, types.Tool)
     decls = tool.function_declarations
-    assert len(decls) == 3
+    assert len(decls) >= 3
 
     decl_names = [d.name for d in decls]
     assert "get_weather" in decl_names

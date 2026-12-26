@@ -19,6 +19,8 @@ def create_reminder(
     remind_at: Optional[str] = None,
     time_or_delay: Optional[str] = None,
     user_id: Optional[str] = None,
+    recurrence: str = "none",
+    conversation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Create a reminder for the authenticated user when user_id is provided."""
     if not title or not isinstance(title, str) or not title.strip():
@@ -33,8 +35,10 @@ def create_reminder(
 
     try:
         if user_id:
-            record = create_user_reminder(user_id=user_id, title=clean_title, remind_at=clean_remind_at)
-            logger.info("Persisted MongoDB reminder %s for user %s", record.get("id"), user_id)
+            from app.personal.service import propose
+            args = {"title":clean_title,"remind_at":clean_remind_at,"recurrence":recurrence}
+            if conversation_id: args["source_conversation_id"] = conversation_id
+            return propose(user_id, "reminder", args)
         else:
             init_db()
             record = insert_reminder(title=clean_title, remind_at=clean_remind_at)
@@ -46,6 +50,8 @@ def create_reminder(
             "reminder": record,
             "message": f"Reminder created: '{record['title']}' for {record['remind_at']}.",
         }
+    except ValueError as exc:
+        return {"status":"error","error":str(exc)[:300]}
     except sqlite3.Error as db_err:
         logger.error("SQLite database error creating reminder: %s", db_err)
         return {"status": "error", "error": f"Database error creating reminder: {db_err}"}

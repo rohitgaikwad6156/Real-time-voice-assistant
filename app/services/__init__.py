@@ -1,41 +1,26 @@
-"""Service layer for voice assistant."""
+"""Service layer. Lazy public exports avoid registry/session import cycles.
 
-from app.services.gemini_client import (
-    GeminiConfigError,
-    GeminiConnectionError,
-    GeminiError,
-    GeminiLiveClient,
-    GeminiLiveConfig,
-    GeminiLiveSession,
-    get_gemini_client,
-    get_gemini_config,
-)
-from app.services.session_manager import (
-    SessionManager,
-    VoiceSession,
-    handle_voice_websocket,
-    session_manager,
-    validate_message,
-)
-from app.services.tool_executor import (
-    ToolExecutor,
-    get_default_tool_executor,
-)
+Feature routers and tools can import their own submodules without eagerly
+creating the Gemini registry or opening any provider connection.
+"""
+from importlib import import_module
 
-__all__ = [
-    "GeminiError",
-    "GeminiConfigError",
-    "GeminiConnectionError",
-    "GeminiLiveConfig",
-    "GeminiLiveSession",
-    "GeminiLiveClient",
-    "get_gemini_config",
-    "get_gemini_client",
-    "SessionManager",
-    "VoiceSession",
-    "handle_voice_websocket",
-    "session_manager",
-    "validate_message",
-    "ToolExecutor",
-    "get_default_tool_executor",
-]
+_EXPORTS = {
+    **{name: 'gemini_client' for name in (
+        'GeminiError', 'GeminiConfigError', 'GeminiConnectionError',
+        'GeminiLiveConfig', 'GeminiLiveSession', 'GeminiLiveClient',
+        'get_gemini_config', 'get_gemini_client')},
+    **{name: 'session_manager' for name in (
+        'SessionManager', 'VoiceSession', 'handle_voice_websocket',
+        'session_manager', 'validate_message')},
+    **{name: 'tool_executor' for name in ('ToolExecutor', 'get_default_tool_executor')},
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(name)
+    value = getattr(import_module(f'{__name__}.{_EXPORTS[name]}'), name)
+    globals()[name] = value
+    return value

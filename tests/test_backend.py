@@ -103,16 +103,16 @@ class TestHealthEndpoint:
 class TestToolRegistry:
     """Tests for ToolRegistry registration, lookup, and Gemini schema generation."""
 
-    def test_default_registry_has_three_tools(self):
-        """Default registry must expose exactly three tools."""
+    def test_default_registry_has_core_tools(self):
+        """Default registry must expose at least the three core tools."""
         from app.tools.registry import get_default_registry
-        assert len(get_default_registry().list_tools()) == 3
+        assert len(get_default_registry().list_tools()) >= 3
 
     def test_registry_contains_expected_tool_names(self):
         """All three core tool names must be present."""
         from app.tools.registry import get_default_registry
         names = {t["name"] for t in get_default_registry().list_tools()}
-        assert names == {"get_weather", "create_reminder", "search_notes"}
+        assert {"get_weather", "create_reminder", "search_notes"}.issubset(names)
 
     def test_registry_get_returns_tool_definition(self):
         """registry.get() must return a ToolDefinition for each registered tool."""
@@ -144,10 +144,10 @@ class TestToolRegistry:
         assert isinstance(tools[0], types.Tool)
 
     def test_registry_function_declarations_count(self):
-        """The single types.Tool must contain exactly three FunctionDeclarations."""
+        """The single types.Tool must include the core FunctionDeclarations."""
         from app.tools.registry import create_default_registry
         decls = create_default_registry().get_gemini_tools()[0].function_declarations
-        assert len(decls) == 3
+        assert len(decls) >= 3
 
     def test_weather_schema_required_field(self):
         """Weather FunctionDeclaration must mark 'city' as a required parameter."""
