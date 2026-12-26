@@ -129,3 +129,9 @@ def test_search_without_key_does_not_contact_provider(monkeypatch):
     monkeypatch.delenv("BRAVE_SEARCH_API_KEY",raising=False)
     monkeypatch.setattr(p,"_http",lambda *a,**kw:pytest.fail("must not fetch"))
     with pytest.raises(k.KnowledgeError,match="off"):p.web_research("news")
+
+def test_hybrid_embedding_can_surface_general_paraphrase_without_keyword_overlap(monkeypatch):
+    monkeypatch.setattr(k,"semantic_scores",lambda q,r:{i:(.89 if x["id"]=="2" else .10) for i,x in enumerate(r)})
+    hits=k.rank("how do plants get nourishment", [row(1,"Programming","Compile a loop."),row(2,"Biology","Leaves harness sunlight for photosynthesis.")])
+    assert [x["id"] for x in hits]==["2"]
+    assert hits[0]["retrieval_mode"]=="hybrid_local_embeddings"
