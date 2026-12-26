@@ -2,8 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="voice-assistant-build" content="public-canonical-2.0">
+  <meta name="theme-color" content="#152d38">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/knowledge.css">
+  <link rel="apple-touch-icon" href="/icons/voice-192.png">
+  <link rel="stylesheet" href="/platform.css?v=1">
   <title>Real-Time AI Voice Assistant</title>
   <link rel="preconnect" href="https://accounts.google.com">
   <link rel="preconnect" href="https://real-time-voice-assistant-9bh1.onrender.com" crossorigin>
@@ -11,6 +16,7 @@
   <link rel="stylesheet" href="/style.css?v=3.5">
 </head>
 <body>
+  <a href="#conversationList" class="platform-skip">Skip to conversation</a>
   <div class="app-layout">
     <header class="top-nav">
       <div class="brand">
@@ -19,7 +25,7 @@
       </div>
       <div class="top-meta">
         <div id="connectionStatus" class="connection-pill connecting" aria-live="polite"><span class="status-dot"></span><span id="connectionText">Starting...</span></div>
-        <div class="model-pill">Gemini 2.5 Native Audio</div>
+        <button id="platform-open" type="button" aria-haspopup="dialog" aria-controls="platform-dialog" disabled>Workspace</button>
       </div>
     </header>
 
@@ -49,7 +55,7 @@
           <div class="panel-title-group"><h3>Live Conversation</h3><span id="turnCounter" class="turn-counter">0 turns</span></div>
           <button id="clearConversationBtn" class="btn-text-action" aria-label="Clear conversation history">Clear</button>
         </div>
-        <div id="conversationList" class="conversation-container" role="log" aria-live="polite">
+        <div id="conversationList" class="conversation-container" tabindex="-1" role="log" aria-live="polite">
           <div class="empty-hint" id="emptyHint"><div class="empty-icon">🎙️</div><p class="empty-title">Ready to assist you</p><p class="empty-desc">Sign in first. The voice assistant starts only after your account is verified.</p></div>
         </div>
       </section>
@@ -63,20 +69,33 @@
           <button id="textButton" class="btn-send" type="button" aria-label="Send message" disabled><span>Send</span></button>
         </form>
       </div>
-      <div class="footer-meta"><div id="stateBadge" class="state-badge state-connecting">CONNECTING</div><span id="recordStatus" class="status-summary">Starting...</span></div>
-    </footer>
+      <div class="footer-meta"><button id="platform-mute" type="button" aria-pressed="false" disabled>Mute mic</button><div id="stateBadge" class="state-badge state-connecting">CONNECTING</div><span id="recordStatus" class="status-summary">Starting...</span></div>
+    <div id="platform-net" role="status" hidden></div></footer>
 
     <div id="toastContainer" class="toast-container" aria-live="assertive"></div>
     <p id="error" hidden></p><div id="results" hidden><p id="transcript"></p><p id="answer"></p></div>
     <button id="voiceButton" style="display:none"></button><audio id="recordedAudio" style="display:none"></audio><audio id="responseAudio" style="display:none"></audio><a id="downloadLink" style="display:none"></a>
   </div>
 
+  <dialog id="platform-dialog" aria-labelledby="platform-title">
+    <header class="pf-header"><div><small>VOICE ASSISTANT</small><h2 id="platform-title">Your workspace</h2></div>
+      <button id="pf-close" type="button" aria-label="Close workspace">Close</button></header>
+    <p id="pf-status" role="status" aria-live="polite"></p>
+    <nav class="pf-nav" aria-label="Workspace sections"><a href="#pf-voice">Voice</a><a href="#pf-offline">Offline</a><a href="#pf-devices">Privacy</a><a href="#platform-extensions">Tools</a></nav>
+    <div id="platform-controls"></div>
+    <div id="platform-extensions"><div id="personal-mount"></div><div id="knowledge-mount"></div><div id="actions-mount"></div></div>
+  </dialog>
+  <script src="/platform-core.js"></script>
+  <script src="/platform.js"></script>
+  <script defer src="/personal-panel.js"></script>
+  <script defer src="/knowledge.js"></script>
+  <script defer src="/actions.js"></script>
   <script>
     (() => {
       if (window.__VOICE_ASSISTANT_BOOT_STARTED__) return;
       window.__VOICE_ASSISTANT_BOOT_STARTED__ = true;
 
-      const BACKEND = "https://real-time-voice-assistant-9bh1.onrender.com";
+      const BACKEND = ["localhost","127.0.0.1","[::1]"].includes(location.hostname) ? location.origin : "https://real-time-voice-assistant-9bh1.onrender.com";
       const WARM_REQUEST_TIMEOUT_MS = 15000;
       const WARM_RETRY_DELAY_MS = 2500;
       let voiceAppLoaded = false;
@@ -126,8 +145,8 @@
 
       window.VOICE_LOAD_AUDIO_DEPENDENCIES = async () => {
         if (window.AudioStreamer && window.AudioPlayer) return;
-        await loadScriptOnce("voice-audio-streamer", "/audio-streamer.js?v=3.0");
-        await loadScriptOnce("voice-audio-player", "/audio-player.js?v=3.0");
+        await loadScriptOnce("voice-audio-streamer", "/audio-streamer.js?v=4.0");
+        await loadScriptOnce("voice-audio-player", "/audio-player.js?v=4.0");
       };
 
       async function pingBackendOnce() {
@@ -169,7 +188,7 @@
 
           // Load auth and Google UI in parallel. google-auth.js safely waits
           // for the auth card if auth.js has not rendered it yet.
-          const authLoad = loadScriptOnce("voice-auth-script", "/auth.js?v=3.1");
+          const authLoad = loadScriptOnce("voice-auth-script", "/auth.js?v=4.0");
           const googleLoad = loadScriptOnce("voice-google-auth-script", "/google-auth.js?v=1.4");
           googleLoad.catch((error) => console.warn("[Startup] Google auth UI unavailable:", error));
           await authLoad;
@@ -189,8 +208,9 @@
             throw new Error("Authenticated WebSocket configuration is missing.");
           }
 
+          window.VoicePlatform?.hydrate(authState);
           voiceAppLoaded = true;
-          await loadScriptOnce("voice-app-script", "/app.js?v=3.15");
+          await loadScriptOnce("voice-app-script", "/app.js?v=4.0");
           // app.js itself enables controls only after the authenticated WebSocket opens.
         } catch (error) {
           voiceAppLoaded = false;
