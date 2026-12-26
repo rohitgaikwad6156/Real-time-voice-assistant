@@ -6,6 +6,9 @@ import math
 import os
 import re
 import sys
+from functools import lru_cache
+from threading import Lock
+from pathlib import Path
 import json
 import subprocess
 from collections import Counter
@@ -140,6 +143,31 @@ def source_rows(uid, did=None, page=None):
                 rows.append({"kind":"note","id":str(n["_id"]),"title":clean(n.get("title")),"page":1,"line_start":a,"line_end":b,"text":s})
     return rows
 
+_EMBED_LOCK = Lock()
+@lru_cache(maxsize=1)
+def _local_encoder(directory):
+    # Only load an operator-provisioned local model; no implicit model downloads or remote code.
+    if not directory or not Path(directory).is_dir(): return None
+    try:
+        from sentence_transformers import SentenceTransformer
+        return SentenceTransformer(directory, local_files_only=True, trust_remote_code=False, device="cpu")
+    except (ImportError, OSError, ValueError):
+        return None
+
+def semantic_scores(query, rows):
+    directory=os.getenv("KNOWLEDGE_EMBEDDINGS_DIR","")
+    if not directory: return {}
+    with _EMBED_LOCK:
+        model=_local_encoder(directory)
+        if model is None: return {}
+        # At most 256 already-owner-filtered chunks. No cross-user caching or persisted vectors.
+        try:
+            vecs=model.encode([query]+[r["title"]+"\n"+r["text"] for r in rows],
+                              batch_size=16,normalize_embeddings=True,show_progress_bar=False)
+            return {i:float(v@vecs[0]) for i,v in enumerate(vecs[1:])}
+        except (RuntimeError,ValueError,TypeError,MemoryError):
+            return {}
+
 def rank(query, rows, limit=5, page_scope=False):
     if not rows: return []
     q=set(tokens(query)); bags=[Counter(tokens(r["title"]+" "+r["text"])) for r in rows]
@@ -149,10 +177,21 @@ def rank(query, rows, limit=5, page_scope=False):
         score=0
         for w in q.intersection(bag):
             score+=(1.4 if w.startswith("concept_") else 1)*math.log(1+(len(rows)-counts[w]+.5)/(counts[w]+.5))*bag[w]/(bag[w]+1.2)
-        if score or page_scope:
-            scored.append((score,i,row))
+        score+=sum((2.0 if word.startswith("concept_") else 0.8) for word in q.intersection(tokens(row["title"])))
+        scored.append((score,i,row))
     scored.sort(key=lambda x:(-x[0],x[1]))
-    return [{**row,"source":j+1} for j,(_,__,row) in enumerate(scored[:limit])]
+    candidates=scored[:256]
+    semantic=semantic_scores(query,[r[2] for r in candidates])
+    matches=[]
+    for i,(lex,index,row) in enumerate(candidates):
+        sim=semantic.get(i,0.0)
+        if lex or (sim>=.44 and semantic) or page_scope:
+            # Normalize lexical scores so high-confidence paraphrases can surface.
+            combined=(lex/(lex+2.0))+(max(0,sim)*.85 if semantic else 0.0)
+            matches.append((combined,index,row))
+    matches.sort(key=lambda x:(-x[0],x[1]))
+    mode="hybrid_local_embeddings" if semantic else "local_keywords_and_concept_expansion"
+    return [{**row,"source":j+1,"retrieval_mode":mode} for j,(_,__,row) in enumerate(matches[:limit])]
 
 def retrieve(uid, query, did=None, page=None):
     if page is not None and (not did or not 1<=page<=MAX_PAGES):
