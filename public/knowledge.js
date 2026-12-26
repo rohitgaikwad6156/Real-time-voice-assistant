@@ -52,7 +52,7 @@
     btn(docs,'Delete selected document',async()=>{const id=req(docsel.value,'Select a single document.');if(!confirm('Permanently remove this document, its source pages and linked saved lessons?'))return;
       await api('/documents/'+encodeURIComponent(id),{method:'DELETE'});await refresh();out(cardout,'Document removed.')});
     const q=input(docs,'Question','area','','Explain how binary search works.'),pg=input(docs,'Specific PDF page (optional)','number');pg.min=1;pg.max=40;
-    function researchAnswer(r){out(cardout,r.answer);if(r.retrieved_at)cardout.append(el('small','Searched '+new Date(r.retrieved_at).toLocaleString()+'. '+r.evidence_type));
+    function researchAnswer(r){out(cardout,r.answer);for(const c of r.claims||[])cardout.append(el('blockquote','['+c.source+'] '+c.quote));if(r.retrieved_at)cardout.append(el('small','Searched '+new Date(r.retrieved_at).toLocaleString()+'. '+r.evidence_type));
       cite(cardout,r.sources);if(r.answer&&r.claims?.length)discuss(cardout,r.answer)}
     btn(docs,'Ask my sources',async()=>{const query=req(q.value,'Enter a question.');researchAnswer(await api('/ask',{body:{query,document_id:docsel.value||null,page:pg.value?Number(pg.value):null}}))});
     btn(docs,'Search the public web',async()=>{researchAnswer(await api('/web',{body:{query:req(q.value,'Enter a web research question.')}}))});
@@ -87,6 +87,10 @@
       so.append(el('p',r.outcome+': '+r.feedback),el('p','Reason: '+r.why))});
     btn(study,'Show due cards',async()=>{const r=await api('/review');out(so,r.cards.length?'Due for review':'No cards due.');
       for(const c of r.cards){const d=el('details');d.append(el('summary',c.front),el('p',c.back));so.append(d);for(const rating of ['again','hard','good'])btn(d,rating,async()=>{const x=await api('/lessons/'+c.lesson_id+'/cards/'+c.id,{body:{rating}});d.replaceWith(el('p','Next review: '+new Date(x.due_at).toLocaleString()))})}});
+    btn(study,'Open saved lessons',async()=>{const r=await api('/lessons');out(so,r.lessons.length?'Select a saved lesson.':'No saved lessons.');
+      for(const item of r.lessons)btn(so,item.topic,async()=>{const d=await api('/lessons/'+item.id);lessonId=item.id;out(so,d.explanation);so.append(el('pre',d.worked_example),el('strong','Quiz: '+d.quiz));cite(so,d.sources);
+        for(const a of d.attempts||[])so.append(el('p',a.outcome+': '+a.feedback));discuss(so,'Please help me save a revision note from this lesson: '+d.explanation);
+        btn(so,'Delete saved lesson',async()=>{if(!confirm('Delete this lesson, attempts and revision cards?'))return;await api('/lessons/'+item.id,{method:'DELETE'});lessonId=null;out(so,'Lesson deleted.')})})});
     const coding=panel('04 / Coding helper','Review a snippet, a selected local file, or one GitHub source file. Code is sent for review only; nothing is run or applied.');
     const filename=input(coding,'Filename or repository-relative path','text','snippet.cpp'),repo=input(coding,'GitHub owner/repository (optional)'),ref=input(coding,'Branch or revision (optional)'),code=input(coding,'Paste code','area');
     const file=input(coding,'Or load local source file','file');file.addEventListener('change',async()=>{const f=file.files[0];if(!f)return;if(f.size>48000){say('Choose a source file smaller than 48 KB.');return}code.value=await f.text();filename.value=f.name;repo.value=''});
@@ -107,6 +111,11 @@
       if(follow)btn(io,'Next follow-up',async()=>{resetQ(follow);follow=''})});
     btn(interview,'Delete this saved interview',async()=>{if(!session)throw Error('No saved interview in this session.');if(!confirm('Delete this saved interview and its transcript?'))return;
       await api('/interviews/'+session,{method:'DELETE'});session=null;out(io,'Saved interview deleted.')});
+    btn(interview,'Open past interviews',async()=>{const r=await api('/interviews');out(io,r.interviews.length?'Select a saved interview.':'No saved interviews.');
+      for(const it of r.interviews)btn(io,it.role+' · '+it.difficulty,async()=>{const d=await api('/interviews/'+it.id);session=it.id;role.value=d.role;level.value=d.level;follow='';question='';
+        out(io,'Interview summary · '+(d.rounds||[]).length+' reviewed answer(s).');for(const round of d.rounds||[]){const det=el('details');det.append(el('summary',round.question),el('blockquote',round.answer),el('p',round.feedback.summary));io.append(det);
+          for(const [key,score] of Object.entries(round.feedback.scores||{}))det.append(el('p',key.replaceAll('_',' ')+': '+(score.score??'unscored')+' · '+score.feedback))}
+        const next=d.rounds?.at(-1)?.feedback?.follow_up;if(next)btn(io,'Continue with follow-up',async()=>resetQ(next))})});
     let lastScope=scope();setInterval(()=>{if(scope()!==lastScope){lastScope=scope();stop();lessonId=null;session=null;question='';follow='';for(const x of [so,co,io,vo,cardout])out(x,'');for(const x of [transcript,code,err,q,vq,answer,tok,image,uploader])x.value='';
       docsel.replaceChildren(new Option('All my documents and notes',''));reviewed.checked=false;saveInterview.checked=false;saveStudy.checked=false;say('')}},500);
   }
