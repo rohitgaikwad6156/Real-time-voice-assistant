@@ -15,7 +15,7 @@
         cache:'no-store',credentials:'omit',signal:opts.signal});
       if(initial!==scope())throw Error('The active conversation changed.');
       if(!r.ok){let d={};try{d=await r.json()}catch{}throw Error(typeof d.detail==='string'?d.detail:'Request failed ('+r.status+'). Check the selected inputs.')}
-      return opts.blob?r.blob():r.json();
+      const payload=await (opts.blob?r.blob():r.json());if(initial!==scope())throw Error('The active conversation changed.');return payload;
     };
     const shell=el('section',null,'knowledge-studio');host.append(shell);
     const head=el('header');head.append(el('small','ASSISTANT WORKSPACE'),el('h2','Knowledge studio'),el('p','Ask questions with sources, work through a lesson, or rehearse an interview.'));
@@ -37,6 +37,7 @@
     const cite=(box,rows)=>{for(const s of rows||[]){const d=el('details');d.append(el('summary','['+s.source+'] '+s.title+(s.page?' · p. '+s.page:'')),el('blockquote',s.text));box.append(d);
       if(s.kind==='document')btn(d,'Inspect source page',async()=>{const data=await api('/documents/'+encodeURIComponent(s.id)+'/pages/'+s.page);
         const prev=d.querySelector('pre');if(prev)prev.remove();d.append(el('pre',data.text||'No extractable text on this page.'))});
+      if(s.kind==='document'&&/\.pdf$/i.test(s.title)){btn(d,'Get original PDF page',async()=>{const b=await api('/documents/'+encodeURIComponent(s.id)+'/pdf',{blob:true});const objectURL=URL.createObjectURL(b);const a=el('a','Open original · page '+s.page);a.href=objectURL+'#page='+s.page;a.target='_blank';a.rel='noopener noreferrer';d.append(a);setTimeout(()=>{URL.revokeObjectURL(objectURL);a.remove()},60000)})}
       if(s.kind==='web'){try{const u=new URL(s.url);if(u.protocol==='https:'){const a=el('a','Open publisher source');a.href=u.href;a.target='_blank';a.rel='noopener noreferrer';d.append(a)}}catch{}}
     }};
     const discuss=(box,txt)=>btn(box,'Discuss in voice chat',async()=>{if(typeof window.VOICE_KNOWLEDGE_SEND_TEXT!=='function'||!await window.VOICE_KNOWLEDGE_SEND_TEXT(txt.slice(0,3200)))throw Error('Start your voice or text chat first.');say('Sent to the current chat.')});
