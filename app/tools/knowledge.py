@@ -34,5 +34,6 @@ def register_knowledge_tools(registry):
         ("study_due","List the signed-in user's study cards due for spaced revision.",study_due,{},[])]
     for name,desc,fn,props,req in specs:
         extra={"read_only":True} if "read_only" in getattr(ToolDefinition,"__dataclass_fields__",{}) else {}
+        if "timeout_seconds" in getattr(ToolDefinition,"__dataclass_fields__",{}): extra["timeout_seconds"]=45 if name=="research_web" else 18
         schema=types.Schema(type=types.Type.OBJECT,properties={k:types.Schema(type=getattr(types.Type,t)) for k,t in props.items()},required=req)
         registry.register(ToolDefinition(name=name,description=desc,func=fn,parameters=schema,**extra))
