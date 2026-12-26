@@ -1,13 +1,13 @@
 /* Only the public application shell can enter this cache. Never store API/auth responses or media. */
 'use strict';
-const CACHE='voice-assistant-shell-v4.2';
+const CACHE='voice-assistant-shell-v4.3';
 const SHELL=['/index.html','/style.css','/platform.css','/platform-core.js','/platform.js','/auth.js','/google-auth.js','/app.js','/audio-player.js','/audio-streamer.js','/manifest.webmanifest','/icons/voice-192.png','/icons/voice-512.png'];
-const EXTRAS=['/personal-panel.js','/knowledge.js','/knowledge.css','/actions.js','/realtime-core.js','/pcm-capture.mjs'];
+const EXTRAS=['/personal-panel.js','/knowledge.js','/knowledge.css','/actions.js','/favicon.ico','/pcm-capture.mjs'];
 const allowed=new Set([...SHELL,...EXTRAS]);
 function acceptable(path,r){
  if(!r||!r.ok||r.type==='opaque'||r.headers.get('Cache-Control')?.includes('private'))return false;
  const mime=(r.headers.get('Content-Type')||'').toLowerCase();
- if(path.endsWith('.js'))return /javascript|ecmascript/.test(mime);if(path.endsWith('.css'))return mime.includes('text/css');if(path.endsWith('html'))return mime.includes('text/html');return path.includes('/icons/')?mime.startsWith('image/'):mime.includes('json');
+ if(path.endsWith('.js')||path.endsWith('.mjs'))return /javascript|ecmascript/.test(mime);if(path.endsWith('.css'))return mime.includes('text/css');if(path.endsWith('html'))return mime.includes('text/html');return (path.includes('/icons/')||path.endsWith('.ico'))?mime.startsWith('image/'):mime.includes('json');
 }
 self.addEventListener('install',e=>e.waitUntil((async()=>{
  const c=await caches.open(CACHE);

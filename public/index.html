@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="voice-assistant-build" content="public-canonical-2.0">
+  <meta name="voice-assistant-build" content="public-canonical-3.0-preview.1">
   <meta name="theme-color" content="#152d38">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/knowledge.css">
+  <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="apple-touch-icon" href="/icons/voice-192.png">
   <link rel="stylesheet" href="/platform.css?v=1">
   <title>Real-Time AI Voice Assistant</title>
@@ -95,9 +96,6 @@
       if (window.__VOICE_ASSISTANT_BOOT_STARTED__) return;
       window.__VOICE_ASSISTANT_BOOT_STARTED__ = true;
 
-      const BACKEND = ["localhost","127.0.0.1","[::1]"].includes(location.hostname) ? location.origin : "https://real-time-voice-assistant-9bh1.onrender.com";
-      const WARM_REQUEST_TIMEOUT_MS = 15000;
-      const WARM_RETRY_DELAY_MS = 2500;
       let voiceAppLoaded = false;
 
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -149,37 +147,6 @@
         await loadScriptOnce("voice-audio-player", "/audio-player.js?v=4.0");
       };
 
-      async function pingBackendOnce() {
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), WARM_REQUEST_TIMEOUT_MS);
-        try {
-          const response = await fetch(`${BACKEND}/health?t=${Date.now()}`, {
-            method: "GET",
-            mode: "cors",
-            cache: "no-store",
-            credentials: "omit",
-            signal: controller.signal,
-          });
-          return response.ok;
-        } catch (_) {
-          return false;
-        } finally {
-          clearTimeout(timeoutId);
-        }
-      }
-
-      async function warmBackendInBackground() {
-        // Do not block login UI on Render cold-start. This request starts waking
-        // the free service while auth.js is already rendering the account screen.
-        for (let attempt = 0; attempt < 12; attempt++) {
-          if (await pingBackendOnce()) {
-            window.__VOICE_BACKEND_WARM__ = true;
-            return;
-          }
-          await sleep(WARM_RETRY_DELAY_MS);
-        }
-      }
-
       async function initializeAuthenticatedFrontendOnce() {
         if (voiceAppLoaded) return;
 
@@ -221,9 +188,9 @@
         }
       }
 
-      // Wake Render immediately in parallel with the login UI. Requests use a
-      // different origin, so this does not block Vercel auth assets.
-      warmBackendInBackground().catch(() => {});
+      // The real auth/session requests wake the API. Do not poll an optional
+      // health route from the page: browsers may block it, and retrying adds
+      // noise without helping sign-in or WebSocket recovery.
       initializeAuthenticatedFrontendOnce().catch((error) => {
         console.error("[Startup] Unexpected boot error:", error);
         updateStartupUI("Startup interrupted — retrying...");
