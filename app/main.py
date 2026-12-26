@@ -93,6 +93,7 @@ ALLOWED_ORIGINS = [
     "http://127.0.0.1:5173",
     "https://real-time-voice-assistant-9bh1.onrender.com",
     "https://real-time-voice-assistant-lovat.vercel.app",
+    "https://preview-w2l5--real-time-voice-assistant.amplify.app",
 ]
 
 custom_frontend = os.getenv("FRONTEND_URL")
