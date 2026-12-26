@@ -3,9 +3,19 @@ services:
     name: real-time-voice-assistant
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000}
-    healthCheckPath: /health
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-10000} --timeout-graceful-shutdown 30 --no-access-log
+    healthCheckPath: /ready
     envVars:
+      - key: VOICE_SHARED_RATE_LIMITS
+        value: 'true'
+      - key: VOICE_SHARED_BUDGETS
+        value: 'true'
+      - key: VOICE_CONCURRENT_SESSIONS
+        value: '2'
+      - key: VOICE_DAILY_SECONDS
+        value: '7200'
+      - key: VOICE_DAILY_TOOL_CALLS
+        value: '300'
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_LIVE_MODEL
