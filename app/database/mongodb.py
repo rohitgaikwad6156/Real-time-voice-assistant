@@ -310,13 +310,21 @@ def save_message(user_id: str, conversation_id: str, role: str, text: str) -> Op
     _maybe_update_conversation_metadata(user_id, conversation_id, role, clean)
     if role == "assistant":
         # Extractive, not model-generated: only the latest completed response refreshes the summary.
-        preview = list(db.messages.find({"user_id": user_id, "conversation_id": conversation_id},
-                        {"text": 1}).sort("_id", DESCENDING).limit(5))
+        owned = {"user_id": user_id, "conversation_id": conversation_id}
+        sample = list(db.messages.find(owned, {"text": 1, "role": 1}).sort("_id", DESCENDING).limit(24))
+        head = list(db.messages.find(owned, {"text": 1, "role": 1}).sort("_id", ASCENDING).limit(3))
+        # Preserve context from before the recent-turn window, rather than summarising
+        # the same few turns the session will already replay. This is bounded/extractive.
+        recent_ids = {x["_id"] for x in sample[:12]}
+        older = {x["_id"]: x for x in head + list(reversed(sample[12:16])) if x["_id"] not in recent_ids}
+        def extract(rows):
+            return " • ".join(x.get("role", "speaker")+": "+" ".join(x.get("text","").split())[:180] for x in rows)[:1500]
+        preview = {x["_id"]: x for x in head + list(reversed(sample[:4]))}
         db.conversations.update_one(
             {"_id": _oid(conversation_id), "user_id": user_id,
              "$or": [{"summary_last_id": {"$exists": False}}, {"summary_last_id": {"$lt": result.inserted_id}}]},
-            {"$set": {"summary": " • ".join(" ".join(x.get("text","").split())[:240] for x in reversed(preview)),
-                      "summary_last_id": result.inserted_id, "summary_version": 1}},
+            {"$set": {"summary": extract(preview.values()), "context_summary": extract(older.values()),
+                      "summary_source_ids": [str(i) for i in preview], "summary_last_id": result.inserted_id, "summary_version": 2}},
         )
     return _serialize(doc)
 
@@ -345,7 +353,7 @@ def delete_conversation_messages(user_id: str, conversation_id: str) -> Optional
         "conversation_id": conversation_id,
     })
     db.conversations.update_one({"_id": _oid(conversation_id), "user_id": user_id},
-        {"$unset": {"summary": "", "summary_last_id": "", "summary_version": ""},
+        {"$unset": {"summary": "", "context_summary": "", "summary_source_ids": "", "summary_last_id": "", "summary_version": ""},
          "$set": {"ai_title_generated": False, "title": "New conversation"}})
     return int(result.deleted_count)
 

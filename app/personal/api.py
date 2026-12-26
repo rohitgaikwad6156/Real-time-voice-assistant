@@ -60,6 +60,12 @@ def router_for(current_user):
     def notifications(user=who):return {"notifications":call(s.notifications,user["id"])}
     @r.post("/notifications/{nid}/read")
     def mark(nid:str,user=who):return {"notification":call(s.read_notification,user["id"],nid)}
+    @r.get("/projects/{rid}/weekly")
+    def weekly(rid:str,user=who):return call(s.weekly_project,user["id"],rid)
+    @r.get("/chats/{cid}/messages/{mid}")
+    def source_message(cid:str,mid:str,user=who):return {"message":call(s.source_message,user["id"],cid,mid)}
+    @r.get("/inbox-count")
+    def badge(user=who):return {"count":call(s.inbox_count,user["id"])}
     @r.get("/proposals")
     def proposals(user=who):return {"proposals":call(s.pending,user["id"])}
     @r.post("/proposals/{rid}/confirm")

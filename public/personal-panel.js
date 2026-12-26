@@ -83,13 +83,20 @@
             btn('Add milestone',()=>patch({action:'add',task:ti.value}),row);
             for(const item of x.tasks||[])btn((item.status==='done'?'Reopen: ':'Complete: ')+item.title,()=>patch({action:item.status==='done'?'reopen':'finish',task_id:item.id}),row);
             const [log,l]=form('Progress update');row.append(log);btn('Record update',()=>patch({action:'progress',update:l.value}),row);
+            btn('Weekly recap',async()=>{const recap=await api('/projects/'+enc(x.id)+'/weekly');if(stale(n,b))return;
+              row.append(node('p','Recorded progress streak: '+recap.progress_streak_days+' day(s).'));
+              for(const item of recap.last_seven_days)row.append(node('p',item.kind+': '+item.text));
+              if(recap.next_open_task)row.append(node('p','Next open milestone: '+recap.next_open_task.title));},row);
             for(const u of (x.progress||[]).slice(-3))row.append(node('p',u.text));}
         }else if(current==='Search'){
           const [ql,q]=form('Search conversations');view.append(ql);
           const showSummary=async(cid)=>{
             const sum=await api('/chats/'+enc(cid)+'/summary');if(stale(n,b))return;
             const row=card(sum.title+' · extractive summary',sum.summary||'No saved messages.');
-            for(const x of sum.sources)row.append(node('p',x.role+': '+x.excerpt));
+            for(const x of sum.sources){const source=node('details'),label=node('summary',x.role+': '+x.excerpt);source.append(label);row.append(source);
+              source.addEventListener('toggle',async()=>{if(!source.open||source.dataset.loaded)return;try{
+                const result=await api('/chats/'+enc(cid)+'/messages/'+enc(x.message_id));if(stale(n,b))return;source.append(node('p',result.message.text));source.dataset.loaded='yes';
+              }catch{source.append(node('p','Source no longer available.'));}});}
             for(const x of sum.proposed_tasks)row.append(node('p','Suggested only: '+x.title));
             btn('Save summary as note',async()=>{await api('/notes','POST',{title:sum.title+' summary',content:sum.summary,tags:['summary'],
               source_conversation_id:cid,source_message_ids:sum.sources.slice(-5).map(x=>x.message_id)});status.textContent='Note saved.';},row);
@@ -108,8 +115,8 @@
     box.addEventListener('toggle',()=>{if(box.open)refresh();else{epoch++;view.replaceChildren();status.textContent='';}});
     window.addEventListener('voice:tool-result',()=>{if(box.open&&current==='Inbox')refresh();});
     const watch=async()=>{if(document.hidden||!state().authenticated)return;
-      try{const b=boundary(),[a,p]=await Promise.all([api('/notifications'),api('/proposals')]);if(b!==boundary())return;
-        const count=p.proposals.length+a.notifications.filter(x=>!x.read_at).length;header.textContent='Personal workspace'+(count?' ('+count+' new)':'');}catch{/* no offline claims */}};
+      try{const b=boundary(),{count}=await api('/inbox-count');if(b!==boundary())return;
+        header.textContent='Personal workspace'+(count?' ('+count+' new)':'');}catch{/* no offline claims */}};
     setInterval(watch,30000);watch();return true;
   }
   if(!mount()){

@@ -64,7 +64,12 @@ def briefing_content(db,uid,prefs,stamp):
             elif key=="calendar":
                 from app.services.google_actions import list_upcoming_for_briefing
                 periods=list_upcoming_for_briefing(uid,stamp,stamp+timedelta(hours=24))
-                value=f"{len(periods)} busy interval(s) in the next 24 hours."
+                zone_now=zone(prefs["timezone"])
+                def local_label(t):
+                    point=t if isinstance(t,datetime) else datetime.fromisoformat(t.replace("Z","+00:00"))
+                    return utc(point).astimezone(zone_now).strftime("%a %H:%M")
+                labels=[local_label(x["start"])+"–"+local_label(x["end"]) for x in periods[:4]]
+                value=f"{len(periods)} busy interval(s) in the next 24 hours."+(" "+", ".join(labels) if labels else "")
             elif key=="weather":
                 if not prefs.get("weather_city"):raise ValueError("Choose a city first.")
                 from app.tools.weather import get_weather

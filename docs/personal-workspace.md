@@ -7,7 +7,7 @@ Mount the personal API with `app.include_router(router_for(current_user))` from 
 - Authenticated notes, tags, source conversation and selected message IDs; Markdown export, editing and deletion.
 - Extractive chat summaries (not invented transcripts), example action suggestions, bounded keyword/synonym search across owned titles and content. No model embedding service required. A proposal does not schedule a task.
 - Confirmed user preferences with source, timestamp and a forget control; private memory mode prevents creation and excludes previous memories from context. It is not a promise to disable normal transcript storage.
-- Projects, user-approved milestones and progress updates. Four specialized modes plus General have versioned behavior without changing access policy.
+- Projects, user-approved milestones and progress updates. An on-demand weekly recap shows recent milestones, recorded progress streak and the next open task. Four specialized modes plus General have versioned behavior and preferred tools without changing access policy.
 - Reminders, recurring occurrences, daily opt-in inbox briefings, quiet hours, separately controlled sources, scheduled time and receipt records.
 
 ## Scheduling
@@ -25,6 +25,8 @@ pip install -r requirements.txt
 pip install "mongomock>=4.3,<5"  # test-only
 python -m pytest -q tests/test_personal_api.py tests/test_personal_time.py
 node --check public/personal-panel.js
+# Optional Chromium exercise using a fixture-only app and browser (requires Playwright):
+CHROMIUM_PATH=/path/to/chromium PYTHON=/path/to/dev/python node tests/personal_browser_smoke.cjs
 ```
 
 The deterministic suite mounts the actual FastAPI router, uses two distinct authenticated owners with a mock MongoDB, and runs the same worker tick as production. It does not prove real MongoDB failover, real device push, third-party OAuth availability, production worker uptime, or any model's speech accuracy. Measure those on an isolated deployment.

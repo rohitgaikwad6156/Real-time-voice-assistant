@@ -15,6 +15,8 @@ MODES={"general":"Give a direct, practical answer.",
        "coding":"Explain the code and propose a minimal change and test. Do not claim unrun tests passed.",
        "interview":"Ask one practice question at a time; wait for the answer before giving specific feedback.",
        "planner":"Separate suggestions from commitments; confirm absolute dates before scheduling anything."}
+MODE_TOOLS={"general":(),"study":("lookup_personal_data","change_note"),"coding":("lookup_personal_data","change_note"),
+            "interview":("lookup_personal_data",),"planner":("lookup_personal_data","change_project","create_reminder")}
 class Missing(LookupError): pass
 class Conflict(ValueError): pass
 def now(): return datetime.now(UTC)
@@ -188,22 +190,23 @@ def search_chats(uid,query,limit=20):
         if score:res.append((score,{"conversation_id":cid,"title":c["title"],"summary":c.get("summary",""),"source_message_id":str(hit["_id"]) if hit else None}))
     return [r for _,r in sorted(res,key=lambda x:-x[0])[:limit]]
 def voice_context(user_id,conversation_id,*,private=False,query=""):
-    uid=owner(user_id);prefs=settings(uid);mode=prefs["mode"]; r=get_database().conversations.find_one({"_id":oid(conversation_id),"user_id":uid},{"summary":1}) if conversation_id else None
+    uid=owner(user_id);prefs=settings(uid);mode=prefs["mode"]; r=get_database().conversations.find_one({"_id":oid(conversation_id),"user_id":uid},{"context_summary":1}) if conversation_id else None
     ms=[];terms=tokens(query)
     if not (private or prefs["private_session"]):
         for item in memories(uid):
             overlap=tokens(item["key"]+" "+item["value"])&terms
             if overlap or re.search(r"language|style|brevity|voice|response|explain",item["key"],re.I):
                 ms.append((len(overlap),{"key":item["key"],"value":item["value"]}))
-    return {"mode":mode,"mode_version":1,"mode_instruction":MODES.get(mode,MODES["general"]),"settings":prefs,
-            "summary":(r or {}).get("summary","")[:1500],"memories":[v for _,v in sorted(ms,key=lambda x:-x[0])[:5]]}
+    return {"mode":mode,"mode_version":1,"mode_instruction":MODES.get(mode,MODES["general"]) + ((" Prefer relevant tools: "+", ".join(MODE_TOOLS[mode])+".") if MODE_TOOLS.get(mode) else ""),
+            "mode_preferred_tools":list(MODE_TOOLS.get(mode,())),"settings":prefs,
+            "summary":(r or {}).get("context_summary","")[:1500],"memories":[v for _,v in sorted(ms,key=lambda x:-x[0])[:5]]}
 
 def projects(uid):
     return [clean(r) for r in get_database().projects.find({"user_id":owner(uid)}).sort("updated_at",-1).limit(100)]
 def put_project(uid,p):
     p=validated(m.Project,p);stamp=now()
     tasks=[{"id":str(ObjectId()),"title":x,"status":"open"} for x in p.pop("milestones")]
-    return inserted(get_database().projects,uid,p|{"tasks":tasks,"progress":[],"created_at":stamp,"updated_at":stamp,"version":1})
+    return inserted(get_database().projects,uid,p|{"tasks":tasks,"progress":[],"activity":[],"created_at":stamp,"updated_at":stamp,"version":1})
 def update_project(uid,rid,p):
     p=validated(m.ProjectEdit,p,True);db=get_database();r=record(db.projects,uid,rid);tasks=r["tasks"];progress=r.get("progress",[]);a=p["action"]
     if a=="add":
@@ -216,7 +219,9 @@ def update_project(uid,rid,p):
         target=next((x for x in tasks if x["id"]==p.get("task_id")),None)
         if target is None:raise Missing("Task not found.")
         target["status"]="done" if a=="finish" else "open"
-    changed=db.projects.find_one_and_update({"_id":r["_id"],"user_id":uid,"version":r["version"]},{"$inc":{"version":1},"$set":{"updated_at":now(),"tasks":tasks,"progress":progress}},return_document=ReturnDocument.AFTER)
+    text=p.get("update") or p.get("task") or next((t["title"] for t in tasks if t["id"]==p.get("task_id")), "")
+    stamp=now();changed=db.projects.find_one_and_update({"_id":r["_id"],"user_id":uid,"version":r["version"]},{"$inc":{"version":1},
+        "$set":{"updated_at":stamp,"tasks":tasks,"progress":progress},"$push":{"activity":{"$each":[{"at":stamp,"kind":a,"text":text}],"$slice":-730}}},return_document=ReturnDocument.AFTER)
     if not changed:raise Conflict("Project changed; refresh and retry.")
     return clean(changed)
 
@@ -272,3 +277,25 @@ def decide(uid,rid,approve):
         raise
     db.personal_proposals.update_one({"_id":row["_id"],"user_id":uid},{"$set":{"status":"confirmed"}})
     return {"status":"confirmed",row["kind"]:result}
+
+def weekly_project(uid,rid):
+    r=record(get_database().projects,uid,rid);tz=zone(settings(uid)["timezone"]);today=now().astimezone(tz).date()
+    log=r.get("activity",[]);days={utc(x["at"]).astimezone(tz).date() for x in log if x["kind"] in ("progress","finish")}
+    end=today if today in days else today-timedelta(days=1);streak=0
+    while end in days:streak+=1;end-=timedelta(days=1)
+    recent=[clean(x) for x in log if 0<=(today-utc(x["at"]).astimezone(tz).date()).days<7]
+    return {"project_id":rid,"title":r["title"],"last_seven_days":recent[-40:],"progress_streak_days":streak,
+            "next_open_task":next((x for x in r.get("tasks",[]) if x["status"]=="open"),None),"scheduled":False}
+
+def source_message(uid,cid,mid):
+    db=get_database();uid=owner(uid);record(db.conversations,uid,cid)
+    r=must(db.messages.find_one({"user_id":uid,"conversation_id":cid,"_id":oid(mid)},{"role":1,"text":1,"created_at":1}))
+    return clean(r)
+
+def inbox_count(uid):
+    db=get_database();uid=owner(uid);count=0
+    for col in (db.reminders,db.personal_settings):
+        row=list(col.aggregate([{"$match":{"user_id":uid,"inbox.0":{"$exists":True}}},{"$unwind":"$inbox"},
+                                 {"$match":{"inbox.read_at":None}},{"$count":"n"}]))
+        count+=row[0]["n"] if row else 0
+    return count+db.personal_proposals.count_documents({"user_id":uid,"status":"pending","expires_at":{"$gt":now()}})

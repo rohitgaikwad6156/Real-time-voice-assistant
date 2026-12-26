@@ -112,3 +112,36 @@ def test_expired_proposal_and_unauthenticated_request(setup):
     r=propose_memory("language","Hindi","a");db.personal_proposals.update_one({"user_id":"a"},{"$set":{"expires_at":t-timedelta(seconds=1)}})
     assert client(c,"POST","/proposals/"+r["proposal_id"]+"/confirm").status_code==404
     assert not s.memories("a")
+
+def test_weekly_progress_sources_and_private_badge(setup):
+    c,db,t=setup;pr=s.put_project("a",{"title":"DSA","goal":"Study","milestones":["Revise trees"]})
+    rid=pr["id"];s.update_project("a",rid,{"action":"finish","task_id":pr["tasks"][0]["id"]})
+    week=client(c,"GET","/projects/"+rid+"/weekly").json()
+    assert week["progress_streak_days"]==1 and week["next_open_task"] is None
+    assert week["last_seven_days"][0]["text"]=="Revise trees" and not week["scheduled"]
+    assert client(c,"GET","/projects/"+rid+"/weekly","b").status_code==404
+    cid=mongodb.create_conversation("a")["id"];mid=mongodb.save_message("a",cid,"user","Here is the exact original.")["id"]
+    url="/chats/"+cid+"/messages/"+mid
+    assert client(c,"GET",url).json()["message"]["text"]=="Here is the exact original."
+    assert client(c,"GET",url,"b").status_code==404
+    propose_memory("voice style","Concise","a")
+    assert client(c,"GET","/inbox-count").json()=={"count":1}
+    assert client(c,"GET","/inbox-count","b").json()=={"count":0}
+def test_quiet_hours_shift_and_worker_restart(setup):
+    c,db,t=setup
+    saved=client(c,"PATCH","/settings",data={"timezone":"UTC","briefing_enabled":True,"briefing_time":"23:30","quiet_start":"22:00","quiet_end":"07:00"})
+    assert saved.status_code==200
+    assert not w.run_once(db,t.replace(hour=23,minute=59))
+    newday=t+timedelta(days=1)
+    assert not w.run_once(db,newday.replace(hour=6,minute=59))
+    assert w.run_once(db,newday.replace(hour=7,minute=0))==1
+    assert not w.run_once(db,newday.replace(hour=7,minute=2))
+
+def test_older_context_is_separate_from_recent_window(setup):
+    c,db,t=setup;cid=mongodb.create_conversation("a")["id"]
+    mongodb.save_message("a",cid,"user","Use project codename Mango.")
+    for i in range(16):mongodb.save_message("a",cid,"assistant",f"Recent reply {i}.")
+    context=s.voice_context("a",cid)
+    assert "Mango" in context["summary"] and "Recent reply 15." not in context["summary"]
+    assert not s.voice_context("b",cid)["summary"]
+    mongodb.delete_conversation_messages("a",cid);assert not s.voice_context("a",cid)["summary"]

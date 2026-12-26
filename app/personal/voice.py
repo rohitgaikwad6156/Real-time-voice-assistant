@@ -5,6 +5,7 @@ def lookup_personal_data(kind,query="",resource_id="",user_id=None,conversation_
     uid=s.owner(user_id);kind=str(kind)
     if kind=="notes":data=s.notes(uid,query,8) if not resource_id else [s.get_note(uid,resource_id)]
     elif kind=="reminders":data=s.reminders(uid)[:20]
+    elif kind=="weekly":data=s.weekly_project(uid,resource_id)
     elif kind=="projects":data=s.projects(uid)[:12]
     elif kind=="memory":data=[] if s.settings(uid)["private_session"] else s.memories(uid)[:20]
     elif kind=="chats":data=s.search_chats(uid,query)
@@ -65,7 +66,7 @@ def register_personal_tools(registry):
         registry.register(ToolDefinition(name=fn.__name__,description=desc,
             parameters=types.Schema(type=types.Type.OBJECT,properties=props,required=required),func=fn,**opts))
     add(lookup_personal_data,"Read the signed-in user's personal workspace. Summaries cite source messages; proposed tasks are not scheduled.",
-        {"kind":label("Resource",["notes","reminders","projects","memory","chats","summary","mode"]),"query":label("Search text"),"resource_id":label("Exact resource or conversation id")},["kind"],True)
+        {"kind":label("Resource",["notes","reminders","projects","weekly","memory","chats","summary","mode"]),"query":label("Search text"),"resource_id":label("Exact resource or conversation id")},["kind"],True)
     add(propose_memory,"Propose a personal preference only when explicitly requested. User must confirm in Personal workspace before it is saved.",
         {"key":label("Preference name"),"value":label("Explicitly requested value")},["key","value"])
     add(forget_memory,"Forget the exact explicitly identified saved preference.",{"key":label("Exact saved key")},["key"])
